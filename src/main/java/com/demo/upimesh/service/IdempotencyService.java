@@ -43,6 +43,10 @@ public class IdempotencyService {
         return seen.size();
     }
 
+    public long getTtlSeconds() {
+        return ttlSeconds;
+    }
+
     /** Periodically evict entries past their TTL so the map doesn't grow forever. */
     @Scheduled(fixedDelay = 60_000)
     public void evictExpired() {
