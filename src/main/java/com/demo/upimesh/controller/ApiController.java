@@ -23,6 +23,14 @@ import java.util.*;
 @RequestMapping("/api")
 public class ApiController {
 
+    @GetMapping("/health")
+    public Map<String, Object> health() {
+        return Map.of(
+            "status", "UP",
+            "service", "upi-mesh"
+        );
+    }
+
     @Autowired private ServerKeyHolder serverKey;
     @Autowired private DemoService demo;
     @Autowired private MeshSimulatorService mesh;
