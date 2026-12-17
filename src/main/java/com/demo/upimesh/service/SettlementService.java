@@ -1,96 +1,105 @@
 package com.demo.upimesh.service;
 
-import com.demo.upimesh.model.Account;
-import com.demo.upimesh.model.AccountRepository;
-import com.demo.upimesh.model.PaymentInstruction;
-import com.demo.upimesh.model.Transaction;
-import com.demo.upimesh.model.TransactionRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.demo.upimesh.core.TransactionStatus;
+import com.demo.upimesh.model.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
 
 /**
- * Where the actual ledger update happens. Wrapped in a DB transaction so either
- * BOTH the debit and credit happen, or neither does.
+ * The money path. ONE database transaction per payment:
  *
- * The @Version column on Account gives us optimistic locking — if two threads
- * somehow get past idempotency and both try to debit the same account, the
- * second one will fail with OptimisticLockException rather than corrupting
- * the balance. (In a demo the idempotency layer should always catch this first,
- * but defense in depth.)
+ *   1. INSERT the transaction row (status AUTHENTICATED) and flush.
+ *        -> the UNIQUE(packet_hash) and UNIQUE(sender_vpa, nonce) constraints decide races between
+ *           concurrent identical requests. The loser gets a DataIntegrityViolationException, the whole
+ *           transaction rolls back, and the caller resolves it to "duplicate" (see BridgeIngestionService).
+ *   2. Lock both account rows with SELECT ... FOR UPDATE in SORTED vpa order
+ *        -> concurrent A->B and B->A transfers acquire locks in the same order, so no deadlock.
+ *   3. Atomic conditional debit:  UPDATE ... SET balance = balance - :amt WHERE balance >= :amt
+ *        -> check and write are one statement; 0 rows updated means insufficient funds.
+ *        -> CHECK (balance >= 0) in the schema is the final backstop.
+ *   4. Credit the receiver.
+ *   5. Move the transaction to SETTLED. Every status change goes through the state machine and writes
+ *      an audit row IN THE SAME TRANSACTION.
+ *
+ * If anything throws, debit, credit, status and audit rows roll back together: no money is created or
+ * destroyed, and the client can safely retry the same request.
+ *
+ * Insufficient funds is a business outcome, not an error: the row is committed as REJECTED so a retry
+ * of the same payment returns the same answer instead of re-evaluating against a different balance.
  */
 @Service
 public class SettlementService {
 
-    private static final Logger log = LoggerFactory.getLogger(SettlementService.class);
+    private final AccountRepository accounts;
+    private final TransactionRepository txs;
+    private final AuditService audit;
 
-    @Autowired private AccountRepository accounts;
-    @Autowired private TransactionRepository transactions;
+    public SettlementService(AccountRepository accounts, TransactionRepository txs, AuditService audit) {
+        this.accounts = accounts;
+        this.txs = txs;
+        this.audit = audit;
+    }
 
     @Transactional
-    public Transaction settle(PaymentInstruction instruction, String packetHash,
-                              String bridgeNodeId, int hopCount) {
+    public Transaction settle(SettlementCommand c) {
+        PaymentInstruction p = c.instruction();
+        BigDecimal amount = p.getAmount().setScale(2, RoundingMode.UNNECESSARY);
 
-        Account sender = accounts.findById(instruction.getSenderVpa())
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Unknown sender VPA: " + instruction.getSenderVpa()));
+        // Existence pre-check, so that a later DataIntegrityViolationException can only mean
+        // "unique constraint lost a race" and never "foreign key to a missing account".
+        if (!accounts.existsById(p.getSenderVpa())) throw new PaymentRejectedException("UNKNOWN_SENDER");
+        if (!accounts.existsById(p.getReceiverVpa())) throw new PaymentRejectedException("UNKNOWN_RECEIVER");
 
-        Account receiver = accounts.findById(instruction.getReceiverVpa())
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Unknown receiver VPA: " + instruction.getReceiverVpa()));
+        // 1. The arbiter insert.
+        Transaction tx = txs.saveAndFlush(Transaction.authenticated(
+                c.packetHash(), p.getSenderVpa(), p.getReceiverVpa(), amount,
+                Instant.ofEpochMilli(p.getSignedAt()), c.bridgeNodeId(), c.hopCount(),
+                p.getNonce(), c.fingerprint(), c.packetId(), c.keyId()));
+        audit.record(AuditEventType.TRANSACTION_CREATED, tx.getId(), c.packetHash(), c.requestId(),
+                null, TransactionStatus.AUTHENTICATED, null, c.bridgeNodeId(), "hops=" + c.hopCount());
 
-        BigDecimal amount = instruction.getAmount();
-        if (amount.signum() <= 0) {
-            throw new IllegalArgumentException("Amount must be positive");
+        advance(tx, TransactionStatus.VALIDATED, c, null);
+
+        // 2. Row locks in canonical order.
+        List<String> order = Arrays.asList(p.getSenderVpa(), p.getReceiverVpa());
+        order.sort(String::compareTo);
+        for (String vpa : order) {
+            accounts.lockByVpa(vpa).orElseThrow(() -> new IllegalStateException("account vanished while locking"));
         }
 
-        if (sender.getBalance().compareTo(amount) < 0) {
-            log.warn("Insufficient balance: {} has ₹{}, tried to send ₹{}",
-                    sender.getVpa(), sender.getBalance(), amount);
-            return recordRejected(instruction, packetHash, bridgeNodeId, hopCount);
+        advance(tx, TransactionStatus.PROCESSING, c, null);
+
+        // 3. Atomic conditional debit.
+        if (accounts.debitIfSufficient(p.getSenderVpa(), amount) == 0) {
+            tx.markFailed("INSUFFICIENT_FUNDS");
+            advance(tx, TransactionStatus.REJECTED, c, "INSUFFICIENT_FUNDS");
+            audit.record(AuditEventType.TRANSACTION_REJECTED, tx.getId(), c.packetHash(), c.requestId(),
+                    TransactionStatus.PROCESSING, TransactionStatus.REJECTED, "INSUFFICIENT_FUNDS", c.bridgeNodeId(), null);
+            return tx;
         }
 
-        sender.setBalance(sender.getBalance().subtract(amount));
-        receiver.setBalance(receiver.getBalance().add(amount));
-        accounts.save(sender);
-        accounts.save(receiver);
+        // 4. Credit. Exactly one row must change, otherwise abort everything (rollback undoes the debit).
+        if (accounts.credit(p.getReceiverVpa(), amount) != 1) {
+            throw new IllegalStateException("credit did not affect exactly one row");
+        }
 
-        Transaction tx = new Transaction();
-        tx.setPacketHash(packetHash);
-        tx.setSenderVpa(instruction.getSenderVpa());
-        tx.setReceiverVpa(instruction.getReceiverVpa());
-        tx.setAmount(amount);
-        tx.setSignedAt(Instant.ofEpochMilli(instruction.getSignedAt()));
-        tx.setSettledAt(Instant.now());
-        tx.setBridgeNodeId(bridgeNodeId);
-        tx.setHopCount(hopCount);
-        tx.setStatus(Transaction.Status.SETTLED);
-        transactions.save(tx);
-
-        log.info("SETTLED ₹{} from {} to {} (packetHash={}, bridge={}, hops={})",
-                amount, sender.getVpa(), receiver.getVpa(),
-                packetHash.substring(0, 12) + "...", bridgeNodeId, hopCount);
-
+        // 5. Done.
+        advance(tx, TransactionStatus.SETTLED, c, null);
+        audit.record(AuditEventType.TRANSACTION_SETTLED, tx.getId(), c.packetHash(), c.requestId(),
+                TransactionStatus.PROCESSING, TransactionStatus.SETTLED, null, c.bridgeNodeId(), null);
         return tx;
     }
 
-    private Transaction recordRejected(PaymentInstruction instruction, String packetHash,
-                                       String bridgeNodeId, int hopCount) {
-        Transaction tx = new Transaction();
-        tx.setPacketHash(packetHash);
-        tx.setSenderVpa(instruction.getSenderVpa());
-        tx.setReceiverVpa(instruction.getReceiverVpa());
-        tx.setAmount(instruction.getAmount());
-        tx.setSignedAt(Instant.ofEpochMilli(instruction.getSignedAt()));
-        tx.setSettledAt(Instant.now());
-        tx.setBridgeNodeId(bridgeNodeId);
-        tx.setHopCount(hopCount);
-        tx.setStatus(Transaction.Status.REJECTED);
-        return transactions.save(tx);
+    private void advance(Transaction tx, TransactionStatus to, SettlementCommand c, String reason) {
+        TransactionStatus from = tx.getStatus();
+        tx.transitionTo(to); // throws IllegalStateTransitionException on an illegal move
+        audit.record(AuditEventType.STATE_TRANSITION, tx.getId(), c.packetHash(), c.requestId(),
+                from, to, reason, c.bridgeNodeId(), null);
     }
 }

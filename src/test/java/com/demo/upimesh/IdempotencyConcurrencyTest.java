@@ -2,13 +2,11 @@ package com.demo.upimesh;
 
 import com.demo.upimesh.crypto.HybridCryptoService;
 import com.demo.upimesh.crypto.ServerKeyHolder;
+import com.demo.upimesh.model.AccountRepository;
 import com.demo.upimesh.model.MeshPacket;
 import com.demo.upimesh.model.PaymentInstruction;
-import com.demo.upimesh.model.AccountRepository;
 import com.demo.upimesh.service.BridgeIngestionService;
 import com.demo.upimesh.service.DemoService;
-import com.demo.upimesh.service.IdempotencyService;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -20,31 +18,23 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * The killer test: simulates the "three bridges deliver at the same instant"
- * scenario the user explicitly cared about.
+ * The original "three bridges deliver at the same instant" scenario, adapted to the hardened design
+ * (idempotency is now database-backed, so there is no in-memory cache to clear).
  */
-@SpringBootTest
+@SpringBootTest(properties = "spring.datasource.url=jdbc:h2:mem:idem_conc;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000")
 class IdempotencyConcurrencyTest {
 
     @Autowired private DemoService demoService;
     @Autowired private BridgeIngestionService bridge;
-    @Autowired private IdempotencyService idempotency;
     @Autowired private AccountRepository accounts;
     @Autowired private HybridCryptoService crypto;
     @Autowired private ServerKeyHolder serverKey;
 
-    @BeforeEach
-    void clear() {
-        idempotency.clear();
-    }
-
     @Test
     void singlePacketDeliveredByThreeBridgesSettlesExactlyOnce() throws Exception {
-        // Capture starting balances
         BigDecimal aliceBefore = accounts.findById("alice@demo").orElseThrow().getBalance();
         BigDecimal bobBefore = accounts.findById("bob@demo").orElseThrow().getBalance();
 
-        // One packet, but we'll deliver it from 3 "bridges" simultaneously
         MeshPacket packet = demoService.createPacket(
                 "alice@demo", "bob@demo", new BigDecimal("100.00"), "1234", 5);
 
@@ -66,39 +56,36 @@ class IdempotencyConcurrencyTest {
             });
         }
 
-        start.countDown(); // release all 3 threads at once
-        for (Future<?> f : futures) f.get(5, TimeUnit.SECONDS);
+        start.countDown();
+        for (Future<?> f : futures) f.get(30, TimeUnit.SECONDS);
         pool.shutdown();
 
         assertEquals(1, settled.get(), "exactly one bridge should settle");
         assertEquals(2, duplicates.get(), "the other two should be duplicates");
 
-        // Balance moved exactly once
-        BigDecimal aliceAfter = accounts.findById("alice@demo").orElseThrow().getBalance();
-        BigDecimal bobAfter = accounts.findById("bob@demo").orElseThrow().getBalance();
-        assertEquals(aliceBefore.subtract(new BigDecimal("100.00")), aliceAfter);
-        assertEquals(bobBefore.add(new BigDecimal("100.00")), bobAfter);
+        assertEquals(aliceBefore.subtract(new BigDecimal("100.00")), accounts.findById("alice@demo").orElseThrow().getBalance());
+        assertEquals(bobBefore.add(new BigDecimal("100.00")), accounts.findById("bob@demo").orElseThrow().getBalance());
     }
 
     @Test
-    void tamperedCiphertextIsRejected() throws Exception {
+    void tamperedCiphertextIsRejected() {
         MeshPacket packet = demoService.createPacket(
                 "alice@demo", "bob@demo", new BigDecimal("50.00"), "1234", 5);
 
-        // Flip a byte in the middle of the ciphertext
         char[] chars = packet.getCiphertext().toCharArray();
         chars[chars.length / 2] = chars[chars.length / 2] == 'A' ? 'B' : 'A';
         packet.setCiphertext(new String(chars));
 
         BridgeIngestionService.IngestResult r = bridge.ingest(packet, "bridge-x", 1);
         assertEquals("INVALID", r.outcome());
+        assertEquals("INVALID_PACKET", r.reason());
     }
 
     @Test
-    void encryptDecryptRoundTrip() throws Exception {
+    void encryptDecryptRoundTrip() {
         PaymentInstruction original = new PaymentInstruction(
                 "alice@demo", "bob@demo", new BigDecimal("123.45"),
-                "abcdef", "nonce-1", System.currentTimeMillis());
+                null, "nonce-1", System.currentTimeMillis());
 
         String ct = crypto.encrypt(original, serverKey.getPublicKey());
         PaymentInstruction decrypted = crypto.decrypt(ct);

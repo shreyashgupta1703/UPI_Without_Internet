@@ -1,9 +1,8 @@
 package com.demo.upimesh.crypto;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.demo.upimesh.model.PaymentInstruction;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Service;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -13,30 +12,36 @@ import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.interfaces.RSAKey;
 import java.security.spec.MGF1ParameterSpec;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
 
 /**
- * Hybrid encryption — the same pattern used by TLS, PGP, Signal, etc.
+ * Hybrid encryption (RSA-OAEP-SHA256 key wrap + AES-256-GCM payload).
+ * The algorithms are unchanged from the original implementation (they were correct).
  *
- * Why hybrid? RSA can only encrypt small data (~245 bytes for a 2048-bit key).
- * Our payment instruction (JSON) might be ~300 bytes, and in real use we might
- * include device certificates and signatures pushing it well over.
+ * Hardening added here:
+ *  - key id bound into GCM as Additional Authenticated Data, so the id cannot be swapped;
+ *  - several server keys (rotation) selected by key id;
+ *  - RSA block size derived from the key rather than hard-coded;
+ *  - opaque failures: every crypto failure is the same CryptoException (no padding/tag oracle);
+ *  - transient key/plaintext buffers are zeroed after use;
+ *  - SHA-256 of the ciphertext computed over UTF-8 explicitly (was platform charset).
  *
- * Solution: generate a fresh AES key per packet, encrypt the JSON with AES-GCM
- * (fast + authenticated), then encrypt JUST the AES key with RSA-OAEP.
+ * Nonce safety: a FRESH random AES key is generated per packet, so the GCM IV
+ * can never repeat under the same key. The IV is additionally random (SecureRandom).
  *
- * Wire format (after base64 encoding):
- *   [ 256 bytes RSA-encrypted AES key ][ 12 bytes GCM IV ][ ciphertext + 16-byte tag ]
- *
- * AES-GCM is authenticated encryption: any single-bit tampering with the ciphertext
- * causes decryption to fail with an exception. This is what makes it safe for
- * untrusted intermediates to hold.
+ * Wire format (base64): [ RSA-OAEP(AES key) ][ 12-byte IV ][ AES-GCM ciphertext + 16-byte tag ]
  */
-@Service
 public class HybridCryptoService {
 
     private static final String RSA_TRANSFORMATION = "RSA/ECB/OAEPWithSHA-256AndMGF1Padding";
@@ -44,101 +49,143 @@ public class HybridCryptoService {
     private static final int AES_KEY_BITS = 256;
     private static final int GCM_IV_BYTES = 12;
     private static final int GCM_TAG_BITS = 128;
-    private static final int RSA_ENCRYPTED_KEY_BYTES = 256; // for 2048-bit RSA
 
     private final SecureRandom rng = new SecureRandom();
-    private final ObjectMapper json = new ObjectMapper();
+    private final ObjectMapper json = new ObjectMapper()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private final KeyProvider keys;
 
-    @Autowired
-    private ServerKeyHolder serverKey;
+    public HybridCryptoService(KeyProvider keys) {
+        this.keys = keys;
+    }
 
-    /**
-     * Encrypt a payment instruction with the server's public key.
-     * Called by the simulated sender device.
-     */
-    public String encrypt(PaymentInstruction instruction, PublicKey serverPublicKey) throws Exception {
-        byte[] plaintext = json.writeValueAsBytes(instruction);
+    /** Encrypt to the server's current key and tag the packet with that key id. */
+    public String encrypt(PaymentInstruction instruction) {
+        return encrypt(instruction, keys.currentPublicKey(), keys.currentKeyId());
+    }
 
-        // 1. Generate a one-time AES key for this packet.
-        KeyGenerator kg = KeyGenerator.getInstance("AES");
-        kg.init(AES_KEY_BITS);
-        SecretKey aesKey = kg.generateKey();
+    /** Legacy form: no key id (empty AAD). */
+    public String encrypt(PaymentInstruction instruction, PublicKey serverPublicKey) {
+        return encrypt(instruction, serverPublicKey, null);
+    }
 
-        // 2. AES-GCM encrypt the payload.
-        byte[] iv = new byte[GCM_IV_BYTES];
-        rng.nextBytes(iv);
-        Cipher aes = Cipher.getInstance(AES_TRANSFORMATION);
-        aes.init(Cipher.ENCRYPT_MODE, aesKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
-        byte[] aesCiphertext = aes.doFinal(plaintext);
+    public String encrypt(PaymentInstruction instruction, PublicKey serverPublicKey, String keyId) {
+        byte[] plaintext = null;
+        byte[] aesKeyBytes = null;
+        try {
+            plaintext = json.writeValueAsBytes(instruction);
 
-        // 3. RSA-OAEP encrypt the AES key with the server's public key.
-        Cipher rsa = Cipher.getInstance(RSA_TRANSFORMATION);
-        OAEPParameterSpec oaep = new OAEPParameterSpec(
-                "SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT);
-        rsa.init(Cipher.ENCRYPT_MODE, serverPublicKey, oaep);
-        byte[] encryptedAesKey = rsa.doFinal(aesKey.getEncoded());
+            KeyGenerator kg = KeyGenerator.getInstance("AES");
+            kg.init(AES_KEY_BITS, rng);
+            SecretKey aesKey = kg.generateKey();
+            aesKeyBytes = aesKey.getEncoded();
 
-        // 4. Pack: [encrypted AES key][IV][AES ciphertext + tag]
-        ByteBuffer buf = ByteBuffer.allocate(encryptedAesKey.length + iv.length + aesCiphertext.length);
-        buf.put(encryptedAesKey);
-        buf.put(iv);
-        buf.put(aesCiphertext);
+            byte[] iv = new byte[GCM_IV_BYTES];
+            rng.nextBytes(iv);
+            Cipher aes = Cipher.getInstance(AES_TRANSFORMATION);
+            aes.init(Cipher.ENCRYPT_MODE, aesKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] aad = KeyRing.aad(keyId);
+            if (aad.length > 0) aes.updateAAD(aad);
+            byte[] aesCiphertext = aes.doFinal(plaintext);
 
-        return Base64.getEncoder().encodeToString(buf.array());
+            Cipher rsa = Cipher.getInstance(RSA_TRANSFORMATION);
+            rsa.init(Cipher.ENCRYPT_MODE, serverPublicKey, oaep());
+            byte[] wrappedKey = rsa.doFinal(aesKeyBytes);
+
+            ByteBuffer buf = ByteBuffer.allocate(wrappedKey.length + iv.length + aesCiphertext.length);
+            buf.put(wrappedKey).put(iv).put(aesCiphertext);
+            return Base64.getEncoder().encodeToString(buf.array());
+        } catch (Exception e) {
+            throw new CryptoException("Encryption failed");
+        } finally {
+            if (plaintext != null) Arrays.fill(plaintext, (byte) 0);
+            if (aesKeyBytes != null) Arrays.fill(aesKeyBytes, (byte) 0);
+        }
+    }
+
+    public PaymentInstruction decrypt(String base64Ciphertext) {
+        return decrypt(base64Ciphertext, null);
     }
 
     /**
-     * Decrypt with the server's private key.
-     * If anything has been tampered with — wrong key, modified ciphertext,
-     * truncated input — this throws.
+     * @param keyId key id from the packet, or null for legacy packets (then all known keys are tried)
+     * @throws PayloadFormatException authentic ciphertext, but the plaintext is not a payment JSON
+     * @throws CryptoException        anything else (wrong key, tampering, truncation, bad base64...)
      */
-    public PaymentInstruction decrypt(String base64Ciphertext) throws Exception {
-        byte[] all = Base64.getDecoder().decode(base64Ciphertext);
-
-        if (all.length < RSA_ENCRYPTED_KEY_BYTES + GCM_IV_BYTES + GCM_TAG_BITS / 8) {
-            throw new IllegalArgumentException("Ciphertext too short");
+    public PaymentInstruction decrypt(String base64Ciphertext, String keyId) {
+        byte[] all;
+        try {
+            all = Base64.getDecoder().decode(base64Ciphertext);
+        } catch (RuntimeException e) {
+            throw new CryptoException("Decryption failed");
         }
 
-        // Unpack
-        byte[] encryptedAesKey = new byte[RSA_ENCRYPTED_KEY_BYTES];
-        byte[] iv = new byte[GCM_IV_BYTES];
-        byte[] aesCiphertext = new byte[all.length - RSA_ENCRYPTED_KEY_BYTES - GCM_IV_BYTES];
+        List<String> candidates = keyId != null ? List.of(keyId) : keys.decryptKeyIds();
+        byte[] aad = KeyRing.aad(keyId);
 
+        byte[] plaintext = null;
+        for (String kid : candidates) {
+            PrivateKey pk = keys.privateKey(kid).orElse(null);
+            if (pk == null) continue;
+            try {
+                plaintext = decryptWith(pk, all, aad);
+                break;
+            } catch (Exception ignored) {
+                // try next candidate; never reveal which step failed
+            }
+        }
+        if (plaintext == null) throw new CryptoException("Decryption failed");
+
+        try {
+            return json.readValue(plaintext, PaymentInstruction.class);
+        } catch (Exception e) {
+            throw new PayloadFormatException();
+        } finally {
+            Arrays.fill(plaintext, (byte) 0);
+        }
+    }
+
+    private byte[] decryptWith(PrivateKey pk, byte[] all, byte[] aad) throws Exception {
+        int rsaBytes = (((RSAKey) pk).getModulus().bitLength() + 7) / 8;
+        if (all.length < rsaBytes + GCM_IV_BYTES + GCM_TAG_BITS / 8) {
+            throw new IllegalArgumentException("short");
+        }
+        byte[] wrappedKey = new byte[rsaBytes];
+        byte[] iv = new byte[GCM_IV_BYTES];
+        byte[] aesCiphertext = new byte[all.length - rsaBytes - GCM_IV_BYTES];
         ByteBuffer buf = ByteBuffer.wrap(all);
-        buf.get(encryptedAesKey);
-        buf.get(iv);
-        buf.get(aesCiphertext);
+        buf.get(wrappedKey).get(iv).get(aesCiphertext);
 
-        // 1. RSA-decrypt the AES key.
         Cipher rsa = Cipher.getInstance(RSA_TRANSFORMATION);
-        OAEPParameterSpec oaep = new OAEPParameterSpec(
-                "SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT);
-        rsa.init(Cipher.DECRYPT_MODE, serverKey.getPrivateKey(), oaep);
-        byte[] aesKeyBytes = rsa.doFinal(encryptedAesKey);
-        SecretKey aesKey = new SecretKeySpec(aesKeyBytes, "AES");
+        rsa.init(Cipher.DECRYPT_MODE, pk, oaep());
+        byte[] aesKeyBytes = rsa.doFinal(wrappedKey);
+        try {
+            Cipher aes = Cipher.getInstance(AES_TRANSFORMATION);
+            aes.init(Cipher.DECRYPT_MODE, new SecretKeySpec(aesKeyBytes, "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, iv));
+            if (aad.length > 0) aes.updateAAD(aad);
+            return aes.doFinal(aesCiphertext); // verifies the GCM tag
+        } finally {
+            Arrays.fill(aesKeyBytes, (byte) 0);
+        }
+    }
 
-        // 2. AES-GCM decrypt + verify the tag.
-        Cipher aes = Cipher.getInstance(AES_TRANSFORMATION);
-        aes.init(Cipher.DECRYPT_MODE, aesKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
-        byte[] plaintext = aes.doFinal(aesCiphertext);
-
-        return json.readValue(plaintext, PaymentInstruction.class);
+    private static OAEPParameterSpec oaep() {
+        return new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT);
     }
 
     /**
-     * SHA-256 of the ciphertext. THIS is the idempotency key.
-     *
-     * Why ciphertext and not packetId? Because intermediates can rewrite packetId
-     * but cannot forge a valid ciphertext for a different payload. Two delivered
-     * copies of the same packet have identical ciphertexts, hence identical hashes.
+     * SHA-256 of the ciphertext: the packet-level idempotency key. This is a HASH
+     * (a fingerprint), not encryption. Intermediates can rewrite packetId but
+     * cannot forge a different valid ciphertext, so identical deliveries hash identically.
      */
-    public String hashCiphertext(String base64Ciphertext) throws Exception {
-        MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-        byte[] hash = sha256.digest(base64Ciphertext.getBytes());
-        StringBuilder hex = new StringBuilder();
-        for (byte b : hash) {
-            hex.append(String.format("%02x", b));
+    public String hashCiphertext(String base64Ciphertext) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256")
+                    .digest(base64Ciphertext.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(d);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable");
         }
-        return hex.toString();
     }
 }

@@ -6,3 +6,16 @@ target/
 *.iml
 .vscode/
 .DS_Store
+
+# Secrets and local configuration - never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*.pfx
+secrets/
+application-local.properties
+application-*.local.properties

@@ -1,0 +1,421 @@
+package com.demo.upimesh.db;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Verifies the DATABASE-level guarantees against a real H2 engine, using the real Flyway
+ * migration files (V1 + V2) and the same SQL statement protocol as SettlementService:
+ *
+ *   BEGIN
+ *   INSERT transactions ...                       <- arbiter: UNIQUE(packet_hash), UNIQUE(sender,nonce)
+ *   SELECT ... FOR UPDATE  (accounts, sorted vpa) <- row locks, canonical order => no deadlock
+ *   UPDATE accounts SET balance = balance - ? WHERE vpa = ? AND balance >= ?   <- atomic conditional debit
+ *   UPDATE accounts SET balance = balance + ? ...  <- credit
+ *   UPDATE transactions SET status = ...
+ *   COMMIT
+ *
+ * No Spring involved, so these tests are runnable without Maven dependencies other than H2/JUnit.
+ */
+class LedgerSchemaIntegrityTest {
+
+    enum Result { SETTLED, REJECTED, DUPLICATE }
+
+    private String url;
+    private Connection admin;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        url = "jdbc:h2:mem:ledger_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=20000";
+        admin = DriverManager.getConnection(url, "sa", "");
+        runMigration(admin, "V1__baseline_schema.sql");
+        runMigration(admin, "V2__integrity_idempotency_audit.sql");
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        admin.close();
+    }
+
+    // ------------------------------------------------------------------ migration safety
+
+    @Test
+    void v2_backfills_legacy_rows_and_keeps_data() throws Exception {
+        String legacyUrl = "jdbc:h2:mem:legacy_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1";
+        try (Connection c = DriverManager.getConnection(legacyUrl, "sa", "")) {
+            runMigration(c, "V1__baseline_schema.sql");
+            exec(c, "INSERT INTO accounts(vpa, holder_name, balance, version) VALUES ('a@x','A',100.00,NULL)");
+            exec(c, "INSERT INTO accounts(vpa, holder_name, balance, version) VALUES ('b@x','B',50.00,3)");
+            exec(c, "INSERT INTO transactions(packet_hash, sender_vpa, receiver_vpa, amount, signed_at, settled_at, bridge_node_id, hop_count, status) "
+                    + "VALUES ('h1','a@x','b@x',10.00,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'n1',2,'SETTLED')");
+            exec(c, "INSERT INTO transactions(packet_hash, sender_vpa, receiver_vpa, amount, signed_at, settled_at, bridge_node_id, hop_count, status) "
+                    + "VALUES ('h2','a@x','b@x',5.00,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'n1',1,'REJECTED')");
+
+            runMigration(c, "V2__integrity_idempotency_audit.sql");
+
+            try (ResultSet rs = c.createStatement().executeQuery(
+                    "SELECT nonce, payment_fingerprint, version FROM transactions ORDER BY id")) {
+                assertTrue(rs.next());
+                assertTrue(rs.getString(1).startsWith("legacy-"));
+                assertEquals("h1", rs.getString(2));
+                assertEquals(0, rs.getLong(3));
+                assertTrue(rs.next());
+                assertNotEquals(rs.getString(1), "legacy-1", "nonces must be distinct");
+            }
+            assertEquals(0L, scalar(c, "SELECT version FROM accounts WHERE vpa='a@x'"));
+            assertEquals(3L, scalar(c, "SELECT version FROM accounts WHERE vpa='b@x'"));
+            assertEquals(2L, scalar(c, "SELECT COUNT(*) FROM transactions"));
+        }
+    }
+
+    // ------------------------------------------------------------------ constraints
+
+    @Test
+    void packet_hash_is_unique() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        insertTx("h1", "alice@demo", "bob@demo", "10.00", UUID.randomUUID().toString(), "SETTLED");
+        assertUniqueViolation(() -> insertTx("h1", "alice@demo", "bob@demo", "10.00", UUID.randomUUID().toString(), "SETTLED"));
+    }
+
+    @Test
+    void sender_nonce_pair_is_unique_even_with_different_ciphertext() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        String nonce = UUID.randomUUID().toString();
+        insertTx("hashA", "alice@demo", "bob@demo", "10.00", nonce, "SETTLED");
+        assertUniqueViolation(() -> insertTx("hashB", "alice@demo", "bob@demo", "10.00", nonce, "SETTLED"));
+        // but the same nonce from a DIFFERENT sender is a different payment intent
+        insertTx("hashC", "bob@demo", "alice@demo", "1.00", nonce, "SETTLED");
+    }
+
+    @Test
+    void foreign_keys_are_enforced() throws Exception {
+        seed("alice@demo", "1000.00");
+        SQLException e = assertThrows(SQLException.class,
+                () -> insertTx("h1", "alice@demo", "ghost@demo", "10.00", UUID.randomUUID().toString(), "SETTLED"));
+        assertEquals("23506", e.getSQLState(), "referential integrity violation expected");
+        e = assertThrows(SQLException.class, () -> exec(admin,
+                "INSERT INTO audit_events(event_type, transaction_id, created_at) VALUES ('X', 99999, CURRENT_TIMESTAMP)"));
+        assertEquals("23506", e.getSQLState());
+    }
+
+    @Test
+    void check_constraints_protect_financial_invariants() throws Exception {
+        seed("alice@demo", "100.00");
+        seed("bob@demo", "0.00");
+        assertEquals("23513", assertThrows(SQLException.class,
+                () -> exec(admin, "UPDATE accounts SET balance = -0.01 WHERE vpa='alice@demo'")).getSQLState(), "negative balance");
+        assertEquals("23513", assertThrows(SQLException.class,
+                () -> insertTx("h1", "alice@demo", "bob@demo", "0.00", UUID.randomUUID().toString(), "SETTLED")).getSQLState(), "zero amount");
+        assertEquals("23513", assertThrows(SQLException.class,
+                () -> insertTx("h2", "alice@demo", "bob@demo", "-5.00", UUID.randomUUID().toString(), "SETTLED")).getSQLState(), "negative amount");
+        assertEquals("23513", assertThrows(SQLException.class,
+                () -> insertTx("h3", "alice@demo", "alice@demo", "5.00", UUID.randomUUID().toString(), "SETTLED")).getSQLState(), "self transfer");
+        assertEquals("23513", assertThrows(SQLException.class,
+                () -> insertTx("h4", "alice@demo", "bob@demo", "5.00", UUID.randomUUID().toString(), "DONE")).getSQLState(), "invalid status");
+    }
+
+    // ------------------------------------------------------------------ atomicity / rollback
+
+    @Test
+    void failure_mid_transfer_rolls_back_debit_credit_and_transaction_row() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        try (Connection c = DriverManager.getConnection(url, "sa", "")) {
+            c.setAutoCommit(false);
+            insertTx(c, "h1", "alice@demo", "bob@demo", "300.00", UUID.randomUUID().toString(), "PROCESSING");
+            assertEquals(1, update(c, "UPDATE accounts SET balance = balance - 300.00 WHERE vpa='alice@demo' AND balance >= 300.00"));
+            assertEquals(1, update(c, "UPDATE accounts SET balance = balance + 300.00 WHERE vpa='bob@demo'"));
+            // simulate the database/process failing before COMMIT
+            c.rollback();
+        }
+        assertEquals(new BigDecimal("1000.00"), balance("alice@demo"));
+        assertEquals(new BigDecimal("0.00"), balance("bob@demo"));
+        assertEquals(0L, scalar(admin, "SELECT COUNT(*) FROM transactions"));
+    }
+
+    @Test
+    void balance_check_rejects_overdraft_without_touching_balances() throws Exception {
+        seed("alice@demo", "100.00");
+        seed("bob@demo", "0.00");
+        assertEquals(Result.REJECTED, transfer("alice@demo", "bob@demo", "500.00", "h1", UUID.randomUUID().toString()));
+        assertEquals(new BigDecimal("100.00"), balance("alice@demo"));
+        assertEquals(new BigDecimal("0.00"), balance("bob@demo"));
+        assertEquals("REJECTED", str("SELECT status FROM transactions WHERE packet_hash='h1'"));
+    }
+
+    // ------------------------------------------------------------------ concurrency
+
+    @Test
+    void two_concurrent_800_payments_from_1000_only_one_succeeds() throws Exception {
+        for (int round = 0; round < 25; round++) {            // repeat: races are probabilistic
+            exec(admin, "DELETE FROM audit_events");
+            exec(admin, "DELETE FROM transactions");
+            exec(admin, "DELETE FROM accounts");
+            seed("alice@demo", "1000.00");
+            seed("bob@demo", "0.00");
+            seed("carol@demo", "0.00");
+
+            List<Result> results = runConcurrently(
+                    () -> transfer("alice@demo", "bob@demo", "800.00", "hA" + UUID.randomUUID(), UUID.randomUUID().toString()),
+                    () -> transfer("alice@demo", "carol@demo", "800.00", "hB" + UUID.randomUUID(), UUID.randomUUID().toString()));
+
+            assertEquals(1, count(results, Result.SETTLED), "round " + round);
+            assertEquals(1, count(results, Result.REJECTED), "round " + round);
+            assertEquals(new BigDecimal("200.00"), balance("alice@demo"));
+            assertEquals(new BigDecimal("800.00"), balance("bob@demo").add(balance("carol@demo")));
+        }
+    }
+
+    @Test
+    void many_concurrent_payments_never_overspend_and_money_is_conserved() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        List<Callable<Result>> tasks = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            final int n = i;
+            tasks.add(() -> transfer("alice@demo", "bob@demo", "100.00", "h" + n, UUID.randomUUID().toString()));
+        }
+        List<Result> results = runConcurrently(tasks);
+
+        assertEquals(10, count(results, Result.SETTLED), "exactly 1000/100 payments can succeed");
+        assertEquals(30, count(results, Result.REJECTED));
+        assertEquals(new BigDecimal("0.00"), balance("alice@demo"));
+        assertEquals(new BigDecimal("1000.00"), balance("bob@demo"));
+        assertTrue(balance("alice@demo").signum() >= 0);
+    }
+
+    @Test
+    void opposite_direction_transfers_do_not_deadlock_and_conserve_money() throws Exception {
+        seed("alice@demo", "10000.00");
+        seed("bob@demo", "10000.00");
+        List<Callable<Result>> tasks = new ArrayList<>();
+        for (int i = 0; i < 30; i++) {
+            final int n = i;
+            tasks.add(() -> transfer("alice@demo", "bob@demo", "10.00", "ab" + n, UUID.randomUUID().toString()));
+            tasks.add(() -> transfer("bob@demo", "alice@demo", "10.00", "ba" + n, UUID.randomUUID().toString()));
+        }
+        List<Result> results = runConcurrently(tasks);
+        assertEquals(60, count(results, Result.SETTLED));
+        assertEquals(new BigDecimal("20000.00"), balance("alice@demo").add(balance("bob@demo")));
+        assertEquals(new BigDecimal("10000.00"), balance("alice@demo"), "30 out, 30 in");
+    }
+
+    @Test
+    void same_packet_hash_submitted_concurrently_creates_exactly_one_transaction() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        String hash = "same-ciphertext-hash";
+        String nonce = UUID.randomUUID().toString();
+        List<Callable<Result>> tasks = new ArrayList<>();
+        for (int i = 0; i < 10; i++) tasks.add(() -> transfer("alice@demo", "bob@demo", "100.00", hash, nonce));
+        List<Result> results = runConcurrently(tasks);
+
+        assertEquals(1, count(results, Result.SETTLED));
+        assertEquals(9, count(results, Result.DUPLICATE));
+        assertEquals(1L, scalar(admin, "SELECT COUNT(*) FROM transactions"));
+        assertEquals(new BigDecimal("900.00"), balance("alice@demo"), "debited exactly once");
+        assertEquals(new BigDecimal("100.00"), balance("bob@demo"), "credited exactly once");
+    }
+
+    @Test
+    void same_nonce_with_fresh_ciphertext_concurrently_still_creates_one_transaction() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        String nonce = UUID.randomUUID().toString();
+        List<Callable<Result>> tasks = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            final int n = i; // every retry re-encrypts => different packet hash, same signed nonce
+            tasks.add(() -> transfer("alice@demo", "bob@demo", "100.00", "ciphertext-" + n, nonce));
+        }
+        List<Result> results = runConcurrently(tasks);
+
+        assertEquals(1, count(results, Result.SETTLED));
+        assertEquals(9, count(results, Result.DUPLICATE));
+        assertEquals(new BigDecimal("900.00"), balance("alice@demo"));
+    }
+
+    @Test
+    void different_idempotency_keys_each_create_their_own_transaction() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        List<Callable<Result>> tasks = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            final int n = i;
+            tasks.add(() -> transfer("alice@demo", "bob@demo", "100.00", "diff-" + n, UUID.randomUUID().toString()));
+        }
+        List<Result> results = runConcurrently(tasks);
+        assertEquals(5, count(results, Result.SETTLED));
+        assertEquals(new BigDecimal("500.00"), balance("alice@demo"));
+    }
+
+    // =================================================================== protocol under test
+
+    /** Mirrors SettlementService.settle(). One connection == one DB transaction. */
+    private Result transfer(String from, String to, String amount, String packetHash, String nonce) throws Exception {
+        try (Connection c = DriverManager.getConnection(url, "sa", "")) {
+            c.setAutoCommit(false);
+            try {
+                long txId;
+                try {
+                    txId = insertTx(c, packetHash, from, to, amount, nonce, "PROCESSING");
+                } catch (SQLException e) {
+                    c.rollback();
+                    if ("23505".equals(e.getSQLState())) return Result.DUPLICATE;
+                    throw e;
+                }
+                // lock both accounts in canonical (sorted) order => no lock-order deadlock
+                List<String> order = new ArrayList<>(List.of(from, to));
+                Collections.sort(order);
+                for (String vpa : order) {
+                    try (PreparedStatement ps = c.prepareStatement("SELECT vpa FROM accounts WHERE vpa = ? FOR UPDATE")) {
+                        ps.setString(1, vpa);
+                        try (ResultSet rs = ps.executeQuery()) { assertTrue(rs.next()); }
+                    }
+                }
+                int debited;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "UPDATE accounts SET balance = balance - ?, version = version + 1 WHERE vpa = ? AND balance >= ?")) {
+                    ps.setBigDecimal(1, new BigDecimal(amount));
+                    ps.setString(2, from);
+                    ps.setBigDecimal(3, new BigDecimal(amount));
+                    debited = ps.executeUpdate();
+                }
+                if (debited == 0) {
+                    update(c, "UPDATE transactions SET status='REJECTED', failure_reason='INSUFFICIENT_FUNDS' WHERE id=" + txId);
+                    c.commit();
+                    return Result.REJECTED;
+                }
+                try (PreparedStatement ps = c.prepareStatement(
+                        "UPDATE accounts SET balance = balance + ?, version = version + 1 WHERE vpa = ?")) {
+                    ps.setBigDecimal(1, new BigDecimal(amount));
+                    ps.setString(2, to);
+                    assertEquals(1, ps.executeUpdate());
+                }
+                update(c, "UPDATE transactions SET status='SETTLED' WHERE id=" + txId);
+                c.commit();
+                return Result.SETTLED;
+            } catch (Exception e) {
+                try { c.rollback(); } catch (SQLException ignored) { }
+                throw e;
+            }
+        }
+    }
+
+    // =================================================================== helpers
+
+    private List<Result> runConcurrently(Callable<Result>... tasks) throws Exception {
+        return runConcurrently(Arrays.asList(tasks));
+    }
+
+    private List<Result> runConcurrently(List<Callable<Result>> tasks) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(2, tasks.size()));
+        try {
+            CountDownLatch ready = new CountDownLatch(tasks.size());
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<Result>> futures = new ArrayList<>();
+            for (Callable<Result> t : tasks) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return t.call();
+                }));
+            }
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            go.countDown();
+            List<Result> out = new ArrayList<>();
+            for (Future<Result> f : futures) out.add(f.get(60, TimeUnit.SECONDS));
+            return out;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static int count(List<Result> rs, Result r) {
+        return (int) rs.stream().filter(x -> x == r).count();
+    }
+
+    private void seed(String vpa, String balance) throws SQLException {
+        exec(admin, "INSERT INTO accounts(vpa, holder_name, balance, version) VALUES ('" + vpa + "','" + vpa + "'," + balance + ",0)");
+    }
+
+    private long insertTx(String hash, String from, String to, String amount, String nonce, String status) throws SQLException {
+        return insertTx(admin, hash, from, to, amount, nonce, status);
+    }
+
+    private long insertTx(Connection c, String hash, String from, String to, String amount, String nonce, String status) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO transactions(packet_hash, sender_vpa, receiver_vpa, amount, signed_at, settled_at, bridge_node_id, "
+                        + "hop_count, status, nonce, payment_fingerprint) "
+                        + "VALUES (?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'node',1,?,?,?)",
+                Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, hash);
+            ps.setString(2, from);
+            ps.setString(3, to);
+            ps.setBigDecimal(4, new BigDecimal(amount));
+            ps.setString(5, status);
+            ps.setString(6, nonce);
+            ps.setString(7, "fp-" + nonce);
+            ps.executeUpdate();
+            try (ResultSet k = ps.getGeneratedKeys()) {
+                return k.next() ? k.getLong(1) : -1;
+            }
+        }
+    }
+
+    private BigDecimal balance(String vpa) throws SQLException {
+        try (PreparedStatement ps = admin.prepareStatement("SELECT balance FROM accounts WHERE vpa=?")) {
+            ps.setString(1, vpa);
+            try (ResultSet rs = ps.executeQuery()) { assertTrue(rs.next()); return rs.getBigDecimal(1); }
+        }
+    }
+
+    private String str(String sql) throws SQLException {
+        try (ResultSet rs = admin.createStatement().executeQuery(sql)) { assertTrue(rs.next()); return rs.getString(1); }
+    }
+
+    private static long scalar(Connection c, String sql) throws SQLException {
+        try (ResultSet rs = c.createStatement().executeQuery(sql)) { assertTrue(rs.next()); return rs.getLong(1); }
+    }
+
+    private static void exec(Connection c, String sql) throws SQLException {
+        try (Statement s = c.createStatement()) { s.execute(sql); }
+    }
+
+    private static int update(Connection c, String sql) throws SQLException {
+        try (Statement s = c.createStatement()) { return s.executeUpdate(sql); }
+    }
+
+    private interface SqlRunnable { void run() throws Exception; }
+
+    private static void assertUniqueViolation(SqlRunnable r) {
+        SQLException e = assertThrows(SQLException.class, r::run);
+        assertEquals("23505", e.getSQLState(), "unique violation expected");
+    }
+
+    private static void runMigration(Connection c, String file) throws Exception {
+        try (InputStream in = LedgerSchemaIntegrityTest.class.getResourceAsStream("/db/migration/" + file)) {
+            assertNotNull(in, file + " not found on classpath");
+            String sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            StringBuilder cleaned = new StringBuilder();
+            for (String line : sql.split("\n")) {
+                if (!line.trim().startsWith("--")) cleaned.append(line).append('\n');
+            }
+            for (String stmt : cleaned.toString().split(";")) {
+                if (!stmt.isBlank()) exec(c, stmt.trim());
+            }
+        }
+    }
+}

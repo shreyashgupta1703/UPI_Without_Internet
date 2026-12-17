@@ -56,6 +56,8 @@
         .status-REJECTED { color: #f85149; font-weight: 600; }
         .status-DUPLICATE_DROPPED { color: #d29922; font-weight: 600; }
         .status-INVALID { color: #f85149; font-weight: 600; }
+        .status-CONFLICT { color: #f85149; font-weight: 600; }
+        .status-RATE_LIMITED, .status-RETRY_LATER { color: #d29922; font-weight: 600; }
         #log {
             background: #010409; color: #7ee787; padding: 12px; border-radius: 6px;
             font-family: 'Consolas', 'Monaco', monospace; font-size: 12px;
@@ -232,7 +234,7 @@ async function flushBridges() {
 
 async function resetMesh() {
     await fetch('/api/mesh/reset', {method: 'POST'});
-    log('🗑 mesh + idempotency cache cleared');
+    log('🗑 mesh cleared (idempotency records are durable and are kept)');
     refresh();
 }
 

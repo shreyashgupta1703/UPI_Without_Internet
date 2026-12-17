@@ -21,7 +21,13 @@ public class Account {
     @Column(nullable = false, precision = 19, scale = 2)
     private BigDecimal balance;
 
-    @Version  // Optimistic locking — prevents lost updates on concurrent transfers
+    /** Base64 X.509 Ed25519 public key of the account holder's device. Verifies payment signatures. */
+    @Column(length = 512)
+    private String devicePublicKey;
+
+    // Backstop only: settlement serialises on row locks (see SettlementService). Balances are
+    // changed with atomic conditional UPDATEs and protected by CHECK (balance >= 0) in the database.
+    @Version
     private Long version;
 
     public Account() {}
@@ -40,6 +46,9 @@ public class Account {
 
     public BigDecimal getBalance() { return balance; }
     public void setBalance(BigDecimal balance) { this.balance = balance; }
+
+    public String getDevicePublicKey() { return devicePublicKey; }
+    public void setDevicePublicKey(String devicePublicKey) { this.devicePublicKey = devicePublicKey; }
 
     public Long getVersion() { return version; }
     public void setVersion(Long version) { this.version = version; }
