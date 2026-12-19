@@ -30,5 +30,11 @@ class ApiAdminLockoutTest {
         assertEquals(429, locked.getResponse().getStatus());
         assertNotNull(locked.getResponse().getHeader("Retry-After"));
         assertTrue(locked.getResponse().getContentAsString().contains("RATE_LIMITED"));
+
+        // Regression: the lockout must protect EVERY admin endpoint, not only the first ones that were listed.
+        for (String path : new String[]{"/api/audit", "/api/metrics", "/api/transactions"}) {
+            MvcResult r = mvc.perform(get(path).header("X-Admin-Token", "test-admin-token-0123456789abcdef")).andReturn();
+            assertEquals(429, r.getResponse().getStatus(), path + " must also honour the lockout");
+        }
     }
 }

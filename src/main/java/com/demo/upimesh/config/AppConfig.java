@@ -4,9 +4,9 @@ import com.demo.upimesh.core.FreshnessPolicy;
 import com.demo.upimesh.core.OpsMetrics;
 import com.demo.upimesh.crypto.HybridCryptoService;
 import com.demo.upimesh.crypto.ServerKeyHolder;
-import com.demo.upimesh.ratelimit.AbuseProtection;
-import com.demo.upimesh.ratelimit.FailureLockout;
-import com.demo.upimesh.ratelimit.InMemoryRateLimiter;
+import com.demo.upimesh.ratelimit.*;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -55,12 +55,21 @@ public class AppConfig {
     }
 
     /**
-     * Single-JVM, in-memory rate limiting. For several instances replace the RateLimiter with a
-     * Redis-backed implementation (see README, "Production scaling").
+     * Abuse protection (rate limits + lockout).
+     *
+     * upi.redis.enabled=false (dev/test): in-memory, correct for ONE instance.
+     * upi.redis.enabled=true  (prod): Redis holds the counters, so every instance enforces the SAME limit.
+     *   Each Redis-backed component is wrapped in a Resilient* decorator: if Redis is slow or down the request
+     *   is limited by the local in-memory limiter instead of failing, behind a circuit breaker.
      */
     @Bean
     public AbuseProtection abuseProtection(
             Clock clock,
+            OpsMetrics metrics,
+            ObjectProvider<StringRedisTemplate> redisTemplate,
+            @Value("${upi.redis.enabled:false}") boolean redisEnabled,
+            @Value("${upi.redis.key-prefix:upi}") String redisKeyPrefix,
+            @Value("${upi.redis.circuit-cooldown-seconds:5}") long redisCooldownSeconds,
             @Value("${upi.ratelimit.ingest-per-ip-per-minute:600}") int ingestPerIp,
             @Value("${upi.ratelimit.admin-per-ip-per-minute:120}") int adminPerIp,
             @Value("${upi.ratelimit.public-per-ip-per-minute:300}") int publicPerIp,
@@ -72,10 +81,25 @@ public class AppConfig {
         Duration window = Duration.ofMinutes(5);
         Duration base = Duration.ofSeconds(lockBaseSeconds);
         Duration max = Duration.ofSeconds(lockMaxSeconds);
-        return new AbuseProtection(
-                new InMemoryRateLimiter(clock),
-                new FailureLockout(clock, ingestFailures, window, base, max),
-                new FailureLockout(clock, adminFailures, window, base, max),
-                ingestPerIp, adminPerIp, publicPerIp, perSender);
+
+        RateLimiter limiter = new InMemoryRateLimiter(clock);
+        FailureTracker ingestTracker = new FailureLockout(clock, ingestFailures, window, base, max);
+        FailureTracker adminTracker = new FailureLockout(clock, adminFailures, window, base, max);
+
+        StringRedisTemplate template = redisEnabled ? redisTemplate.getIfAvailable() : null;
+        if (template != null) {
+            RedisScriptExecutor redis = new SpringRedisScriptExecutor(template);
+            Duration cooldown = Duration.ofSeconds(redisCooldownSeconds);
+            Runnable fallbackUsed = () -> metrics.increment("redis.fallback_used");
+            limiter = new ResilientRateLimiter(new RedisRateLimiter(redis, redisKeyPrefix), limiter,
+                    clock, cooldown, fallbackUsed);
+            ingestTracker = new ResilientFailureTracker(
+                    new RedisFailureTracker(redis, redisKeyPrefix, "ingest", ingestFailures, window, base, max),
+                    ingestTracker, clock, cooldown, fallbackUsed);
+            adminTracker = new ResilientFailureTracker(
+                    new RedisFailureTracker(redis, redisKeyPrefix, "admin", adminFailures, window, base, max),
+                    adminTracker, clock, cooldown, fallbackUsed);
+        }
+        return new AbuseProtection(limiter, ingestTracker, adminTracker, ingestPerIp, adminPerIp, publicPerIp, perSender);
     }
 }
