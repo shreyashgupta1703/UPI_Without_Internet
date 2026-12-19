@@ -9,7 +9,12 @@ import java.util.List;
  * variables - never their values.
  */
 public record SecuritySettings(String environment, String adminToken,
-                               String serverPrivateKey, boolean demoEnabled) {
+                               String serverPrivateKey, boolean demoEnabled, String databaseUrl) {
+
+    /** Backwards-compatible constructor (no database URL known). */
+    public SecuritySettings(String environment, String adminToken, String serverPrivateKey, boolean demoEnabled) {
+        this(environment, adminToken, serverPrivateKey, demoEnabled, "");
+    }
 
     public boolean isProduction() {
         return "prod".equalsIgnoreCase(environment);
@@ -36,6 +41,9 @@ public record SecuritySettings(String environment, String adminToken,
             }
             if (demoEnabled) {
                 problems.add("UPI_DEMO_ENABLED must be false in production");
+            }
+            if (databaseUrl != null && databaseUrl.toLowerCase().startsWith("jdbc:h2:")) {
+                problems.add("UPI_DB_URL must point to PostgreSQL in production (H2 is a development database)");
             }
         }
         if (!problems.isEmpty()) {

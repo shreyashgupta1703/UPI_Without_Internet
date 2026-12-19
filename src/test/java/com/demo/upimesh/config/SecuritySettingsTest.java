@@ -42,4 +42,20 @@ class SecuritySettingsTest {
         assertFalse(e.getMessage().contains(secretKey));
         assertFalse(e.getMessage().contains("abc"));
     }
+
+    @Test void prod_rejects_an_h2_database() {
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> new SecuritySettings("prod", LONG_TOKEN, "k", false, "jdbc:h2:mem:x").validate());
+        assertTrue(e.getMessage().contains("PostgreSQL"));
+        assertDoesNotThrow(() -> new SecuritySettings("prod", LONG_TOKEN, "k", false,
+                "jdbc:postgresql://db:5432/upi").validate());
+        assertDoesNotThrow(() -> new SecuritySettings("dev", "", "", true, "jdbc:h2:mem:x").validate(), "H2 is fine in dev");
+    }
+
+    @Test void database_url_is_never_echoed_in_the_error() {
+        String url = "jdbc:h2:mem:secretname";
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> new SecuritySettings("prod", LONG_TOKEN, "k", false, url).validate());
+        assertFalse(e.getMessage().contains("secretname"));
+    }
 }

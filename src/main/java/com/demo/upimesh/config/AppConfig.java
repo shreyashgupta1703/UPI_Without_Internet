@@ -30,8 +30,9 @@ public class AppConfig {
             @Value("${upi.security.environment:dev}") String environment,
             @Value("${upi.security.admin-token:}") String adminToken,
             @Value("${upi.crypto.private-key:}") String serverPrivateKey,
-            @Value("${upi.demo.enabled:true}") boolean demoEnabled) {
-        SecuritySettings s = new SecuritySettings(environment, adminToken, serverPrivateKey, demoEnabled);
+            @Value("${upi.demo.enabled:true}") boolean demoEnabled,
+            @Value("${spring.datasource.url:}") String databaseUrl) {
+        SecuritySettings s = new SecuritySettings(environment, adminToken, serverPrivateKey, demoEnabled, databaseUrl);
         s.validate();
         return s;
     }

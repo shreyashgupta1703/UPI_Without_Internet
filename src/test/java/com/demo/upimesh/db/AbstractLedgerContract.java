@@ -19,8 +19,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * migration files (V1 + V2) and the same SQL statement protocol as SettlementService:
  *
  *   BEGIN
- *   INSERT transactions ...                       <- arbiter: UNIQUE(packet_hash), UNIQUE(sender,nonce)
  *   SELECT ... FOR UPDATE  (accounts, sorted vpa) <- row locks, canonical order => no deadlock
+ *   INSERT transactions ...                       <- arbiter: UNIQUE(packet_hash), UNIQUE(sender,nonce)
  *   UPDATE accounts SET balance = balance - ? WHERE vpa = ? AND balance >= ?   <- atomic conditional debit
  *   UPDATE accounts SET balance = balance + ? ...  <- credit
  *   UPDATE transactions SET status = ...
@@ -28,17 +28,26 @@ import static org.junit.jupiter.api.Assertions.*;
  *
  * No Spring involved, so these tests are runnable without Maven dependencies other than H2/JUnit.
  */
-class LedgerSchemaIntegrityTest {
+abstract class AbstractLedgerContract {
 
     enum Result { SETTLED, REJECTED, DUPLICATE }
 
-    private String url;
+    /** Engine-specific SQLSTATEs. Unique violations are 23505 on every engine. */
+    protected abstract String fkViolationState();
+    protected abstract String checkViolationState();
+
+    /** A connection to a database/schema that is empty and private to this test. */
+    protected abstract Connection newConnection() throws Exception;
+    /** Same isolated database as newConnection() (called from worker threads). */
+    protected abstract void prepareIsolatedDatabase() throws Exception;
+    protected abstract void dropIsolatedDatabase() throws Exception;
+
     private Connection admin;
 
     @BeforeEach
     void setUp() throws Exception {
-        url = "jdbc:h2:mem:ledger_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=20000";
-        admin = DriverManager.getConnection(url, "sa", "");
+        prepareIsolatedDatabase();
+        admin = newConnection();
         runMigration(admin, "V1__baseline_schema.sql");
         runMigration(admin, "V2__integrity_idempotency_audit.sql");
     }
@@ -46,14 +55,16 @@ class LedgerSchemaIntegrityTest {
     @AfterEach
     void tearDown() throws Exception {
         admin.close();
+        dropIsolatedDatabase();
     }
 
     // ------------------------------------------------------------------ migration safety
 
     @Test
     void v2_backfills_legacy_rows_and_keeps_data() throws Exception {
-        String legacyUrl = "jdbc:h2:mem:legacy_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1";
-        try (Connection c = DriverManager.getConnection(legacyUrl, "sa", "")) {
+        dropIsolatedDatabase();            // start over: this test needs a database that only has V1
+        prepareIsolatedDatabase();
+        try (Connection c = newConnection()) {
             runMigration(c, "V1__baseline_schema.sql");
             exec(c, "INSERT INTO accounts(vpa, holder_name, balance, version) VALUES ('a@x','A',100.00,NULL)");
             exec(c, "INSERT INTO accounts(vpa, holder_name, balance, version) VALUES ('b@x','B',50.00,3)");
@@ -105,25 +116,25 @@ class LedgerSchemaIntegrityTest {
         seed("alice@demo", "1000.00");
         SQLException e = assertThrows(SQLException.class,
                 () -> insertTx("h1", "alice@demo", "ghost@demo", "10.00", UUID.randomUUID().toString(), "SETTLED"));
-        assertEquals("23506", e.getSQLState(), "referential integrity violation expected");
+        assertEquals(fkViolationState(), e.getSQLState(), "referential integrity violation expected");
         e = assertThrows(SQLException.class, () -> exec(admin,
                 "INSERT INTO audit_events(event_type, transaction_id, created_at) VALUES ('X', 99999, CURRENT_TIMESTAMP)"));
-        assertEquals("23506", e.getSQLState());
+        assertEquals(fkViolationState(), e.getSQLState());
     }
 
     @Test
     void check_constraints_protect_financial_invariants() throws Exception {
         seed("alice@demo", "100.00");
         seed("bob@demo", "0.00");
-        assertEquals("23513", assertThrows(SQLException.class,
+        assertEquals(checkViolationState(), assertThrows(SQLException.class,
                 () -> exec(admin, "UPDATE accounts SET balance = -0.01 WHERE vpa='alice@demo'")).getSQLState(), "negative balance");
-        assertEquals("23513", assertThrows(SQLException.class,
+        assertEquals(checkViolationState(), assertThrows(SQLException.class,
                 () -> insertTx("h1", "alice@demo", "bob@demo", "0.00", UUID.randomUUID().toString(), "SETTLED")).getSQLState(), "zero amount");
-        assertEquals("23513", assertThrows(SQLException.class,
+        assertEquals(checkViolationState(), assertThrows(SQLException.class,
                 () -> insertTx("h2", "alice@demo", "bob@demo", "-5.00", UUID.randomUUID().toString(), "SETTLED")).getSQLState(), "negative amount");
-        assertEquals("23513", assertThrows(SQLException.class,
+        assertEquals(checkViolationState(), assertThrows(SQLException.class,
                 () -> insertTx("h3", "alice@demo", "alice@demo", "5.00", UUID.randomUUID().toString(), "SETTLED")).getSQLState(), "self transfer");
-        assertEquals("23513", assertThrows(SQLException.class,
+        assertEquals(checkViolationState(), assertThrows(SQLException.class,
                 () -> insertTx("h4", "alice@demo", "bob@demo", "5.00", UUID.randomUUID().toString(), "DONE")).getSQLState(), "invalid status");
     }
 
@@ -133,7 +144,7 @@ class LedgerSchemaIntegrityTest {
     void failure_mid_transfer_rolls_back_debit_credit_and_transaction_row() throws Exception {
         seed("alice@demo", "1000.00");
         seed("bob@demo", "0.00");
-        try (Connection c = DriverManager.getConnection(url, "sa", "")) {
+        try (Connection c = newConnection()) {
             c.setAutoCommit(false);
             insertTx(c, "h1", "alice@demo", "bob@demo", "300.00", UUID.randomUUID().toString(), "PROCESSING");
             assertEquals(1, update(c, "UPDATE accounts SET balance = balance - 300.00 WHERE vpa='alice@demo' AND balance >= 300.00"));
@@ -265,18 +276,13 @@ class LedgerSchemaIntegrityTest {
 
     /** Mirrors SettlementService.settle(). One connection == one DB transaction. */
     private Result transfer(String from, String to, String amount, String packetHash, String nonce) throws Exception {
-        try (Connection c = DriverManager.getConnection(url, "sa", "")) {
+        try (Connection c = newConnection()) {
             c.setAutoCommit(false);
             try {
-                long txId;
-                try {
-                    txId = insertTx(c, packetHash, from, to, amount, nonce, "PROCESSING");
-                } catch (SQLException e) {
-                    c.rollback();
-                    if ("23505".equals(e.getSQLState())) return Result.DUPLICATE;
-                    throw e;
-                }
-                // lock both accounts in canonical (sorted) order => no lock-order deadlock
+                // 1. lock both accounts in canonical (sorted) order. This MUST come before the INSERT:
+                //    on PostgreSQL, inserting a row that has a foreign key to accounts takes FOR KEY SHARE
+                //    locks on those account rows, and two transactions that each hold a key-share lock and
+                //    then ask for FOR UPDATE deadlock each other.
                 List<String> order = new ArrayList<>(List.of(from, to));
                 Collections.sort(order);
                 for (String vpa : order) {
@@ -284,6 +290,15 @@ class LedgerSchemaIntegrityTest {
                         ps.setString(1, vpa);
                         try (ResultSet rs = ps.executeQuery()) { assertTrue(rs.next()); }
                     }
+                }
+                // 2. the arbiter INSERT: UNIQUE(packet_hash) and UNIQUE(sender, nonce) pick the winner
+                long txId;
+                try {
+                    txId = insertTx(c, packetHash, from, to, amount, nonce, "PROCESSING");
+                } catch (SQLException e) {
+                    c.rollback();
+                    if ("23505".equals(e.getSQLState())) return Result.DUPLICATE;
+                    throw e;
                 }
                 int debited;
                 try (PreparedStatement ps = c.prepareStatement(
@@ -406,7 +421,7 @@ class LedgerSchemaIntegrityTest {
     }
 
     private static void runMigration(Connection c, String file) throws Exception {
-        try (InputStream in = LedgerSchemaIntegrityTest.class.getResourceAsStream("/db/migration/" + file)) {
+        try (InputStream in = AbstractLedgerContract.class.getResourceAsStream("/db/migration/" + file)) {
             assertNotNull(in, file + " not found on classpath");
             String sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             StringBuilder cleaned = new StringBuilder();

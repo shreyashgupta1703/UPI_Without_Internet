@@ -14,12 +14,13 @@ import java.util.List;
 /**
  * The money path. ONE database transaction per payment:
  *
- *   1. INSERT the transaction row (status AUTHENTICATED) and flush.
+ *   1. Lock both account rows with SELECT ... FOR UPDATE in SORTED vpa order
+ *        -> concurrent A->B and B->A transfers acquire locks in the same order, so no deadlock.
+ *        -> done BEFORE the insert: PostgreSQL's foreign-key key-share locks would otherwise deadlock.
+ *   2. INSERT the transaction row (status AUTHENTICATED) and flush.
  *        -> the UNIQUE(packet_hash) and UNIQUE(sender_vpa, nonce) constraints decide races between
  *           concurrent identical requests. The loser gets a DataIntegrityViolationException, the whole
  *           transaction rolls back, and the caller resolves it to "duplicate" (see BridgeIngestionService).
- *   2. Lock both account rows with SELECT ... FOR UPDATE in SORTED vpa order
- *        -> concurrent A->B and B->A transfers acquire locks in the same order, so no deadlock.
  *   3. Atomic conditional debit:  UPDATE ... SET balance = balance - :amt WHERE balance >= :amt
  *        -> check and write are one statement; 0 rows updated means insufficient funds.
  *        -> CHECK (balance >= 0) in the schema is the final backstop.
@@ -56,7 +57,19 @@ public class SettlementService {
         if (!accounts.existsById(p.getSenderVpa())) throw new PaymentRejectedException("UNKNOWN_SENDER");
         if (!accounts.existsById(p.getReceiverVpa())) throw new PaymentRejectedException("UNKNOWN_RECEIVER");
 
-        // 1. The arbiter insert.
+        // 1. Row locks in canonical order, BEFORE the insert.
+        //    On PostgreSQL the INSERT below takes FOR KEY SHARE locks on both account rows (foreign keys).
+        //    If two transactions inserted first and locked second, each would hold a key-share lock the
+        //    other needs for FOR UPDATE: a deadlock (found by running the ledger contract on a real
+        //    PostgreSQL; H2 does not behave this way). Locking first also means duplicate requests queue
+        //    on the sender's row and are then rejected by the unique constraint.
+        List<String> order = Arrays.asList(p.getSenderVpa(), p.getReceiverVpa());
+        order.sort(String::compareTo);
+        for (String vpa : order) {
+            accounts.lockByVpa(vpa).orElseThrow(() -> new IllegalStateException("account vanished while locking"));
+        }
+
+        // 2. The arbiter insert: UNIQUE(packet_hash) and UNIQUE(sender_vpa, nonce) decide the winner.
         Transaction tx = txs.saveAndFlush(Transaction.authenticated(
                 c.packetHash(), p.getSenderVpa(), p.getReceiverVpa(), amount,
                 Instant.ofEpochMilli(p.getSignedAt()), c.bridgeNodeId(), c.hopCount(),
@@ -65,13 +78,6 @@ public class SettlementService {
                 null, TransactionStatus.AUTHENTICATED, null, c.bridgeNodeId(), "hops=" + c.hopCount());
 
         advance(tx, TransactionStatus.VALIDATED, c, null);
-
-        // 2. Row locks in canonical order.
-        List<String> order = Arrays.asList(p.getSenderVpa(), p.getReceiverVpa());
-        order.sort(String::compareTo);
-        for (String vpa : order) {
-            accounts.lockByVpa(vpa).orElseThrow(() -> new IllegalStateException("account vanished while locking"));
-        }
 
         advance(tx, TransactionStatus.PROCESSING, c, null);
 
