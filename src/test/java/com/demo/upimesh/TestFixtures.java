@@ -49,6 +49,16 @@ public final class TestFixtures {
         }
     }
 
+    /** Polls a condition (never a fixed sleep) until it holds or the timeout passes. */
+    public static boolean eventually(java.time.Duration timeout, java.util.function.BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) return true;
+            Thread.sleep(50);
+        }
+        return condition.getAsBoolean();
+    }
+
     public static long count(List<String> outcomes, String outcome) {
         return outcomes.stream().filter(outcome::equals).count();
     }

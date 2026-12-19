@@ -39,6 +39,12 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class PipelineLogicTest {
 
+    /** Records the events SettlementService writes in the same (fake) transaction as the payment. */
+    static final class CapturingOutbox implements com.demo.upimesh.events.OutboxWriter {
+        final List<com.demo.upimesh.events.PaymentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        @Override public void write(com.demo.upimesh.events.PaymentEvent e) { events.add(e); }
+    }
+
     /** The "database". All access is serialised, standing in for row locks / unique indexes. */
     static final class Ledger {
         final Map<String, Account> accounts = new HashMap<>();
@@ -52,6 +58,7 @@ class PipelineLogicTest {
     private HybridCryptoService crypto;
     private KeyRing ring;
     private BridgeIngestionService bridge;
+    private CapturingOutbox outbox;
     private final Map<String, KeyPair> devices = new HashMap<>();
 
     @BeforeEach
@@ -71,8 +78,9 @@ class PipelineLogicTest {
         TransactionRepository txRepo = proxy(TransactionRepository.class, txHandler());
         AuditEventRepository auditRepo = proxy(AuditEventRepository.class, auditHandler());
         AuditService audit = new AuditService(auditRepo);
+        outbox = new CapturingOutbox();
         IdempotencyService idem = new IdempotencyService(txRepo);
-        SettlementService settlement = new SettlementService(accounts, txRepo, audit);
+        SettlementService settlement = new SettlementService(accounts, txRepo, audit, outbox);
         AbuseProtection protection = new AbuseProtection(new InMemoryRateLimiter(clock),
                 new FailureLockout(clock, 20, Duration.ofMinutes(5), Duration.ofSeconds(30), Duration.ofMinutes(15)),
                 new FailureLockout(clock, 5, Duration.ofMinutes(5), Duration.ofSeconds(30), Duration.ofMinutes(15)),
@@ -244,6 +252,47 @@ class PipelineLogicTest {
         assertEquals("SETTLED", r.outcome());
         assertEquals("unknown", ledger.txs.get(0).getBridgeNodeId());
         assertEquals(32, ledger.txs.get(0).getHopCount(), "hop count clamped");
+    }
+
+    // ------------------------------------------------------------------ transactional outbox
+
+    @Test
+    void a_settled_payment_writes_exactly_one_PaymentSettled_event_for_that_transaction() {
+        IngestResult r = ingest(packet("alice@demo", "bob@demo", "100.00", nonce(), now()));
+        assertEquals(1, outbox.events.size());
+        var e = outbox.events.get(0);
+        assertEquals("PaymentSettled", e.eventType());
+        assertEquals(r.transactionId().longValue(), e.transactionId());
+        assertEquals("100.00", e.amount());
+        assertEquals("SETTLED", e.status());
+    }
+
+    @Test
+    void a_rejected_payment_writes_a_PaymentRejected_event_with_the_reason() {
+        ingest(packet("alice@demo", "bob@demo", "5000.00", nonce(), now()));
+        assertEquals(1, outbox.events.size());
+        assertEquals("PaymentRejected", outbox.events.get(0).eventType());
+        assertEquals("INSUFFICIENT_FUNDS", outbox.events.get(0).failureReason());
+    }
+
+    @Test
+    void duplicates_and_invalid_requests_write_no_events() {
+        MeshPacket p = packet("alice@demo", "bob@demo", "10.00", nonce(), now());
+        ingest(p); ingest(p); ingest(p);
+        PaymentInstruction forged = new PaymentInstruction("alice@demo", "bob@demo", bd("1.00"), null, nonce(), now());
+        forged.setSignature(PaymentSigner.sign(forged, PaymentSigner.generateKeyPair().getPrivate()));
+        ingest(wrap(forged));
+        ingest(packet("alice@demo", "bob@demo", "1.00", nonce(), now() - 2 * 86_400_000L));
+        assertEquals(1, outbox.events.size(), "one payment, one event");
+    }
+
+    @Test
+    void twenty_racing_duplicates_still_produce_exactly_one_event() throws Exception {
+        MeshPacket p = packet("alice@demo", "bob@demo", "100.00", nonce(), now());
+        List<Callable<String>> tasks = new ArrayList<>();
+        for (int i = 0; i < 20; i++) tasks.add(() -> ingest(p).outcome());
+        runAll(tasks);
+        assertEquals(1, outbox.events.size());
     }
 
     // ------------------------------------------------------------------ races

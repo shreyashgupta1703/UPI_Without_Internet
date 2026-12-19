@@ -1,6 +1,8 @@
 package com.demo.upimesh.service;
 
 import com.demo.upimesh.core.TransactionStatus;
+import com.demo.upimesh.events.OutboxWriter;
+import com.demo.upimesh.events.PaymentEvent;
 import com.demo.upimesh.model.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -27,6 +29,8 @@ import java.util.List;
  *   4. Credit the receiver.
  *   5. Move the transaction to SETTLED. Every status change goes through the state machine and writes
  *      an audit row IN THE SAME TRANSACTION.
+ *   6. Write the PaymentSettled / PaymentRejected event to the transactional outbox, in the same transaction.
+ *      A relay publishes it to Kafka later (see events.OutboxRelay).
  *
  * If anything throws, debit, credit, status and audit rows roll back together: no money is created or
  * destroyed, and the client can safely retry the same request.
@@ -40,11 +44,14 @@ public class SettlementService {
     private final AccountRepository accounts;
     private final TransactionRepository txs;
     private final AuditService audit;
+    private final OutboxWriter outbox;
 
-    public SettlementService(AccountRepository accounts, TransactionRepository txs, AuditService audit) {
+    public SettlementService(AccountRepository accounts, TransactionRepository txs, AuditService audit,
+                             OutboxWriter outbox) {
         this.accounts = accounts;
         this.txs = txs;
         this.audit = audit;
+        this.outbox = outbox;
     }
 
     @Transactional
@@ -87,6 +94,8 @@ public class SettlementService {
             advance(tx, TransactionStatus.REJECTED, c, "INSUFFICIENT_FUNDS");
             audit.record(AuditEventType.TRANSACTION_REJECTED, tx.getId(), c.packetHash(), c.requestId(),
                     TransactionStatus.PROCESSING, TransactionStatus.REJECTED, "INSUFFICIENT_FUNDS", c.bridgeNodeId(), null);
+            // Transactional outbox: the event commits (or rolls back) together with the rejection. See OutboxWriter.
+            outbox.write(PaymentEvent.of(PaymentEvent.REJECTED, tx));
             return tx;
         }
 
@@ -99,6 +108,9 @@ public class SettlementService {
         advance(tx, TransactionStatus.SETTLED, c, null);
         audit.record(AuditEventType.TRANSACTION_SETTLED, tx.getId(), c.packetHash(), c.requestId(),
                 TransactionStatus.PROCESSING, TransactionStatus.SETTLED, null, c.bridgeNodeId(), null);
+        // Transactional outbox: the event commits (or rolls back) together with the debit and credit.
+        // Kafka is NOT involved here, so a broker outage can never fail or roll back a payment.
+        outbox.write(PaymentEvent.of(PaymentEvent.SETTLED, tx));
         return tx;
     }
 

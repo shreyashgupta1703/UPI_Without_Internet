@@ -1,5 +1,6 @@
 package com.demo.upimesh.ratelimit;
 
+import com.demo.upimesh.support.TestClock;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -10,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Redis-outage behaviour: fall back to local limits, behind a circuit breaker. Deterministic (fake clock). */
 class ResilientLimitersTest {
 
-    private final InMemoryRateLimiterTest.TestClock clock = new InMemoryRateLimiterTest.TestClock();
+    private final TestClock clock = new TestClock();
     private final RateRule rule = new RateRule("ingest", 2, Duration.ofMinutes(1));
     private final AtomicInteger fallbackUsed = new AtomicInteger();
 

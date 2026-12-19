@@ -16,4 +16,5 @@ class LedgerContractH2Test extends AbstractLedgerContract {
     @Override protected void dropIsolatedDatabase() { /* in-memory: vanishes when the last connection closes */ }
     @Override protected String fkViolationState() { return "23506"; }
     @Override protected String checkViolationState() { return "23513"; }
+    @Override protected boolean skipLockedFillsTheBatchExactly() { return false; }
 }

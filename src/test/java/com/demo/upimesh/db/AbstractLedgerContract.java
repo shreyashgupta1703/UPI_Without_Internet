@@ -35,6 +35,12 @@ abstract class AbstractLedgerContract {
     /** Engine-specific SQLSTATEs. Unique violations are 23505 on every engine. */
     protected abstract String fkViolationState();
     protected abstract String checkViolationState();
+    /**
+     * PostgreSQL applies LIMIT after skipping locked rows, so a second relay still gets a full batch.
+     * H2 applies LIMIT first when it scans an index, so under contention a second relay may get FEWER rows
+     * (even none) and simply picks them up on its next poll. Never blocking and never overlapping hold on both.
+     */
+    protected boolean skipLockedFillsTheBatchExactly() { return true; }
 
     /** A connection to a database/schema that is empty and private to this test. */
     protected abstract Connection newConnection() throws Exception;
@@ -50,6 +56,7 @@ abstract class AbstractLedgerContract {
         admin = newConnection();
         runMigration(admin, "V1__baseline_schema.sql");
         runMigration(admin, "V2__integrity_idempotency_audit.sql");
+        runMigration(admin, "V3__outbox_and_consumer_idempotency.sql");
     }
 
     @AfterEach
@@ -74,6 +81,7 @@ abstract class AbstractLedgerContract {
                     + "VALUES ('h2','a@x','b@x',5.00,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'n1',1,'REJECTED')");
 
             runMigration(c, "V2__integrity_idempotency_audit.sql");
+            runMigration(c, "V3__outbox_and_consumer_idempotency.sql");   // the whole chain applies to populated data
 
             try (ResultSet rs = c.createStatement().executeQuery(
                     "SELECT nonce, payment_fingerprint, version FROM transactions ORDER BY id")) {
@@ -272,6 +280,179 @@ abstract class AbstractLedgerContract {
         assertEquals(new BigDecimal("500.00"), balance("alice@demo"));
     }
 
+    // ------------------------------------------------------------------ transactional outbox
+
+    private static java.sql.Timestamp ts(long epochMillis) { return new java.sql.Timestamp(epochMillis); }
+
+    private long insertOutbox(Connection c, String eventId, String status, long nextAttemptAtMillis) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO outbox_events(event_id, aggregate_type, aggregate_id, event_type, payload, status, "
+                        + "failed_attempts, next_attempt_at, created_at) VALUES (?,?,?,?,?,?,0,?,?)",
+                Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, eventId); ps.setString(2, "PAYMENT"); ps.setString(3, "1");
+            ps.setString(4, "PaymentSettled"); ps.setString(5, "{}"); ps.setString(6, status);
+            ps.setTimestamp(7, ts(nextAttemptAtMillis)); ps.setTimestamp(8, ts(System.currentTimeMillis()));
+            ps.executeUpdate();
+            try (ResultSet k = ps.getGeneratedKeys()) { k.next(); return k.getLong(1); }
+        }
+    }
+
+    /** The exact claim statement used by JpaOutboxStore / OutboxEventRepository.claim(). */
+    private List<Long> claim(Connection c, long nowMillis, int limit) throws SQLException {
+        List<Long> ids = new ArrayList<>();
+        try (PreparedStatement ps = c.prepareStatement("SELECT id FROM outbox_events WHERE status = 'PENDING' "
+                + "AND next_attempt_at <= ? ORDER BY id LIMIT " + limit + " FOR UPDATE SKIP LOCKED")) {
+            ps.setTimestamp(1, ts(nowMillis));
+            try (ResultSet rs = ps.executeQuery()) { while (rs.next()) ids.add(rs.getLong(1)); }
+        }
+        return ids;
+    }
+
+    @Test
+    void outbox_claim_returns_due_pending_rows_in_id_order_only() throws Exception {
+        long now = System.currentTimeMillis();
+        long a = insertOutbox(admin, "e-0000000000000000000000000000000001", "PENDING", now - 1000);
+        long future = insertOutbox(admin, "e-0000000000000000000000000000000002", "PENDING", now + 3_600_000);
+        long b = insertOutbox(admin, "e-0000000000000000000000000000000003", "PENDING", now - 500);
+        insertOutbox(admin, "e-0000000000000000000000000000000004", "PUBLISHED", now - 500);
+        insertOutbox(admin, "e-0000000000000000000000000000000005", "FAILED", now - 500);
+        assertEquals(List.of(a, b), claim(admin, now, 10), "published, failed and not-yet-due rows are not claimed");
+        assertEquals(List.of(a), claim(admin, now, 1), "limit respected");
+        assertNotEquals(-1L, future);
+    }
+
+    @Test
+    void two_relays_polling_at_once_claim_disjoint_batches_and_a_rollback_releases_the_rows() throws Exception {
+        long now = System.currentTimeMillis();
+        for (int i = 1; i <= 4; i++) insertOutbox(admin, String.format("e-%034d", i), "PENDING", now - 1000);
+        try (Connection relayA = newConnection(); Connection relayB = newConnection()) {
+            relayA.setAutoCommit(false);
+            relayB.setAutoCommit(false);
+            List<Long> a = claim(relayA, now, 2);
+            List<Long> b = claim(relayB, now, 2);          // must not block and must not see A's rows
+            assertEquals(2, a.size(), "relay A claimed " + a);
+            if (skipLockedFillsTheBatchExactly()) {
+                assertEquals(2, b.size(), "relay B claimed " + b + " (A holds " + a + ")");
+            }
+            assertTrue(java.util.Collections.disjoint(a, b), "no event is published by two relays: " + a + " vs " + b);
+            relayA.rollback();                             // relay A crashes before committing
+            List<Long> again = claim(relayB, now, 4);
+            assertTrue(again.containsAll(a), "rows claimed by a crashed relay become claimable again (outbox recovery)");
+            assertTrue(again.containsAll(b), "and B keeps its own rows");
+            relayB.rollback();
+        }
+    }
+
+    @Test
+    void outbox_row_and_payment_commit_or_roll_back_together() throws Exception {
+        seed("alice@demo", "1000.00");
+        seed("bob@demo", "0.00");
+        // success: payment + outbox event in ONE transaction
+        try (Connection c = newConnection()) {
+            c.setAutoCommit(false);
+            update(c, "UPDATE accounts SET balance = balance - 100 WHERE vpa = 'alice@demo'");
+            update(c, "UPDATE accounts SET balance = balance + 100 WHERE vpa = 'bob@demo'");
+            insertOutbox(c, "e-0000000000000000000000000000000001", "PENDING", System.currentTimeMillis());
+            c.commit();
+        }
+        assertEquals(1L, scalar(admin, "SELECT COUNT(*) FROM outbox_events"));
+        assertEquals(bd("900.00"), balance("alice@demo"));
+        // failure after the outbox insert: BOTH are undone - there is no "paid but no event" and no "event but no payment"
+        try (Connection c = newConnection()) {
+            c.setAutoCommit(false);
+            update(c, "UPDATE accounts SET balance = balance - 100 WHERE vpa = 'alice@demo'");
+            insertOutbox(c, "e-0000000000000000000000000000000002", "PENDING", System.currentTimeMillis());
+            c.rollback();
+        }
+        assertEquals(1L, scalar(admin, "SELECT COUNT(*) FROM outbox_events"));
+        assertEquals(bd("900.00"), balance("alice@demo"));
+    }
+
+    @Test
+    void outbox_constraints_event_id_unique_and_status_values() throws Exception {
+        insertOutbox(admin, "e-0000000000000000000000000000000001", "PENDING", System.currentTimeMillis());
+        assertUniqueViolation(() -> insertOutbox(admin, "e-0000000000000000000000000000000001", "PENDING", System.currentTimeMillis()));
+        assertEquals(checkViolationState(), assertThrows(SQLException.class,
+                () -> insertOutbox(admin, "e-0000000000000000000000000000000002", "SENT", System.currentTimeMillis())).getSQLState());
+    }
+
+    // ------------------------------------------------------------------ idempotent consumer
+
+    private void markProcessed(Connection c, String consumer, String eventId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO processed_events(consumer, event_id, processed_at) VALUES (?,?,?)")) {
+            ps.setString(1, consumer); ps.setString(2, eventId); ps.setTimestamp(3, ts(System.currentTimeMillis()));
+            ps.executeUpdate();
+        }
+    }
+
+    private void notify(Connection c, String eventId, String recipient) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO payment_notifications(event_id, recipient_vpa, kind, message, "
+                + "created_at) VALUES (?,?,?,?,?)")) {
+            ps.setString(1, eventId); ps.setString(2, recipient); ps.setString(3, "MONEY_RECEIVED");
+            ps.setString(4, "m"); ps.setTimestamp(5, ts(System.currentTimeMillis()));
+            ps.executeUpdate();
+        }
+    }
+
+    @Test
+    void the_same_event_cannot_be_marked_processed_twice_by_one_consumer() throws Exception {
+        String id = "e-0000000000000000000000000000000001";
+        markProcessed(admin, "notifications", id);
+        assertUniqueViolation(() -> markProcessed(admin, "notifications", id));
+        markProcessed(admin, "analytics", id);   // a DIFFERENT consumer has its own record
+    }
+
+    @Test
+    void consumer_side_effect_and_processed_marker_roll_back_together() throws Exception {
+        seed("alice@demo", "1.00");
+        String id = "e-0000000000000000000000000000000001";
+        try (Connection c = newConnection()) {
+            c.setAutoCommit(false);
+            notify(c, id, "alice@demo");
+            markProcessed(c, "notifications", id);
+            c.rollback();                          // e.g. the handler failed or the process died before commit
+        }
+        assertEquals(0L, scalar(admin, "SELECT COUNT(*) FROM payment_notifications"));
+        assertEquals(0L, scalar(admin, "SELECT COUNT(*) FROM processed_events"));
+        // so a redelivery processes it normally, exactly once
+        try (Connection c = newConnection()) {
+            c.setAutoCommit(false);
+            notify(c, id, "alice@demo");
+            markProcessed(c, "notifications", id);
+            c.commit();
+        }
+        assertEquals(1L, scalar(admin, "SELECT COUNT(*) FROM payment_notifications"));
+    }
+
+    @Test
+    void two_consumers_handling_the_same_event_at_once_one_wins_and_the_loser_rolls_back_its_side_effect() throws Exception {
+        seed("alice@demo", "1.00");
+        String id = "e-0000000000000000000000000000000001";
+        List<Callable<Result>> tasks = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            tasks.add(() -> {
+                try (Connection c = newConnection()) {
+                    c.setAutoCommit(false);
+                    try {
+                        notify(c, id, "alice@demo");
+                        markProcessed(c, "notifications", id);
+                        c.commit();
+                        return Result.SETTLED;
+                    } catch (SQLException e) {
+                        c.rollback();
+                        if ("23505".equals(e.getSQLState())) return Result.DUPLICATE;
+                        throw e;
+                    }
+                }
+            });
+        }
+        List<Result> results = runConcurrently(tasks);
+        assertEquals(1, count(results, Result.SETTLED));
+        assertEquals(5, count(results, Result.DUPLICATE));
+        assertEquals(1L, scalar(admin, "SELECT COUNT(*) FROM payment_notifications"), "side effect applied exactly once");
+    }
+
     // =================================================================== protocol under test
 
     /** Mirrors SettlementService.settle(). One connection == one DB transaction. */
@@ -390,6 +571,8 @@ abstract class AbstractLedgerContract {
         }
     }
 
+    private static BigDecimal bd(String s) { return new BigDecimal(s); }
+
     private BigDecimal balance(String vpa) throws SQLException {
         try (PreparedStatement ps = admin.prepareStatement("SELECT balance FROM accounts WHERE vpa=?")) {
             ps.setString(1, vpa);
@@ -426,7 +609,9 @@ abstract class AbstractLedgerContract {
             String sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             StringBuilder cleaned = new StringBuilder();
             for (String line : sql.split("\n")) {
-                if (!line.trim().startsWith("--")) cleaned.append(line).append('\n');
+                int comment = line.indexOf("--");          // strip whole-line and trailing comments
+                String code = comment >= 0 ? line.substring(0, comment) : line;
+                if (!code.isBlank()) cleaned.append(code).append('\n');
             }
             for (String stmt : cleaned.toString().split(";")) {
                 if (!stmt.isBlank()) exec(c, stmt.trim());
