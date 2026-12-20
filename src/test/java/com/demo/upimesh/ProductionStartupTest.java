@@ -60,7 +60,9 @@ class ProductionStartupTest {
     @Test
     void the_prod_profile_without_database_credentials_does_not_start() {
         Exception e = assertThrows(Exception.class, () -> SpringApplication.run(UpiMeshApplication.class,
-                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod"));
+                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod",
+                // everything else prod needs is supplied, so the database settings are the ONLY thing missing
+                "--UPI_REDIS_HOST=localhost", "--UPI_REDIS_PASSWORD=unused", "--UPI_KAFKA_BOOTSTRAP_SERVERS=localhost:9092"));
         assertTrue(rootMessage(e).contains("UPI_DB_URL"), "a missing DB variable must fail startup: " + rootMessage(e));
     }
 
@@ -79,7 +81,8 @@ class ProductionStartupTest {
                 "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod",
                 "--UPI_DB_URL=" + pg.jdbcUrl() + sep + "currentSchema=" + schema,
                 "--UPI_DB_USER=" + pg.user(), "--UPI_DB_PASSWORD=" + pg.password(),
-                "--upi.crypto.private-key=" + key,
+                "--UPI_REDIS_HOST=localhost", "--UPI_REDIS_PASSWORD=unused", "--UPI_KAFKA_BOOTSTRAP_SERVERS=localhost:9092",
+                "--upi.crypto.provider=env", "--upi.crypto.private-key=" + key,
                 "--upi.security.admin-token=" + "a".repeat(40))) {
             assertEquals(0, ctx.getBean(AccountRepository.class).count(), "no demo accounts in prod");
         }

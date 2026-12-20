@@ -10,6 +10,7 @@ import com.demo.upimesh.observability.OutboxGauges;
 import com.demo.upimesh.ratelimit.*;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -73,9 +74,17 @@ public class AppConfig {
         return metrics;
     }
 
+    /**
+     * Registers the outbox gauges once every singleton exists. (Declaring OutboxGauges as a MeterBinder bean would
+     * make the MeterRegistry depend on JPA, and the registry is needed very early by filters and metrics.)
+     */
     @Bean
-    public OutboxGauges outboxGauges(OutboxEventRepository repo, Clock clock) {
-        return new OutboxGauges(repo, clock);
+    public SmartInitializingSingleton outboxGaugesRegistrar(ObjectProvider<MeterRegistry> registry,
+                                                           OutboxEventRepository repo, Clock clock) {
+        return () -> {
+            MeterRegistry r = registry.getIfAvailable();
+            if (r != null) new OutboxGauges(repo, clock).bindTo(r);
+        };
     }
 
     /**

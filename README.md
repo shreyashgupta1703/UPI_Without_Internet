@@ -1,5 +1,7 @@
 # UPI Offline Mesh — Demo
 
+> **What this is (and is not).** A security-hardened offline payment *prototype* that demonstrates the core distributed-systems, security, consistency and deferred-settlement challenges involved in offline payments. It is **not** NPCI/UPI infrastructure, it does not talk to any bank or payment network, and it must not be described as such.
+
 A Spring Boot backend that demonstrates **offline UPI payments routed through a Bluetooth-style mesh network**. You're in a basement with zero connectivity. You send your friend ₹500. Your phone encrypts the payment, broadcasts it to nearby phones, and the packet hops device-to-device until *some* phone walks outside, gets 4G, and silently uploads it to this backend. The backend decrypts, deduplicates, and settles.
 
 This repo is the **server side** of that system, plus a software simulator of the mesh so you can demo the whole flow on a single laptop without any real Bluetooth hardware.
@@ -11,18 +13,25 @@ This repo is the **server side** of that system, plus a software simulator of th
 1. [What this demo proves](#what-this-demo-proves)
 2. [How to run it](#how-to-run-it)
 3. [The demo flow (step by step)](#the-demo-flow-step-by-step)
-4. [Configuration and secrets](#configuration-and-secrets)
+4. [Configuration, profiles and secrets](#configuration-profiles-and-secrets)
 5. [Architecture](#architecture)
-6. [Transaction flow](#transaction-flow)
-7. [Security design](#security-design)
-8. [Failure scenarios](#failure-scenarios)
-9. [Database integrity and migrations](#database-integrity-and-migrations)
-10. [API reference](#api-reference)
-11. [Tests and verification status](#tests-and-verification-status)
-12. [Interview map: question → code → test](#interview-map-question--code--test)
-13. [Limitations (not production-ready yet)](#limitations-not-production-ready-yet)
-14. [Production scaling: implemented now vs future](#production-scaling-implemented-now-vs-future)
-15. [Honest limitations of the concept](#honest-limitations-of-the-concept)
+6. [Why each technology exists](#why-each-technology-exists)
+7. [Complete payment request flow](#complete-payment-request-flow)
+8. [Security design](#security-design)
+9. [Idempotency, concurrency and replay protection](#idempotency-concurrency-and-replay-protection)
+10. [Database architecture](#database-architecture)
+11. [Redis responsibilities](#redis-responsibilities)
+12. [Kafka and the transactional outbox](#kafka-and-the-transactional-outbox)
+13. [Observability](#observability)
+14. [Key management](#key-management)
+15. [Docker](#docker)
+16. [CI/CD](#cicd)
+17. [Testing strategy and verification status](#testing-strategy-and-verification-status)
+18. [Failure scenarios](#failure-scenarios)
+19. [API reference](#api-reference)
+20. [Interview map and guide](#interview-map-and-guide)
+21. [Production limitations](#production-limitations)
+22. [Honest limitations of the concept](#honest-limitations-of-the-concept)
 
 ---
 
@@ -45,7 +54,8 @@ You'll see most of this in the dashboard; the rest is demonstrated by the tests.
 ### Prerequisites
 
 - **JDK 17 or newer** installed and on PATH (or `JAVA_HOME` set). Check with `java -version`.
-- That's it. No database to install (an in-memory H2 is used by default), no Redis, no Maven (the wrapper handles it). Just Java.
+- That's it for local development. No database to install (an in-memory H2 is used by the default `dev` profile), no Redis, no Kafka, no Maven (the wrapper handles it). Just Java.
+- Optional: **Docker** for the full PostgreSQL + Redis + Kafka stack (see [Docker](#docker)) and for the integration tests that use real infrastructure.
 
 ### Run on Windows
 
@@ -75,10 +85,18 @@ You'll get a dark dashboard with everything you need to drive the demo.
 
 `Ctrl+C` in the terminal.
 
+### Three ways to run it
+
+| Mode | Command | What you get |
+|---|---|---|
+| **Local, no Docker** | `./mvnw spring-boot:run` | `dev` profile: in-memory H2, in-process rate limits, events off, demo dashboard |
+| **Full stack, demo** | `docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --build` | Dashboard on **real** PostgreSQL + Redis + Kafka (after `scripts/generate-env.sh`) |
+| **Full stack, production-like** | `docker compose up -d --build` | `prod` profile: no demo accounts, admin token required, Vault/env keys, health probes |
+
 ### Run the tests
 
-```cmd
-mvnw.cmd test
+```bash
+./mvnw test          # H2-based tests always run; PostgreSQL/Redis/Kafka tests use Docker (Testcontainers) or are skipped
 ```
 
 See [Tests and verification status](#tests-and-verification-status) for what each test class proves.
@@ -150,94 +168,151 @@ They fire several threads at `BridgeIngestionService.ingest()` simultaneously wi
 
 ---
 
-## Configuration and secrets
 
-**Nothing secret is stored in the repository.** Secrets come from environment variables (see [`.env.example`](.env.example)); `.env`, `*.pem`, `*.key` etc. are git-ignored. Spring Boot does not read `.env` files by itself, so export the variables in your shell or inject them from your process manager / container runtime / secret store.
+## Configuration, profiles and secrets
 
-| Variable | Purpose | Dev default | Production |
-|---|---|---|---|
-| `UPI_ENV` | `dev` or `prod` | `dev` | `prod` |
-| `UPI_SERVER_PRIVATE_KEY` | base64 PKCS#8 RSA-2048+ private key | *empty → ephemeral key generated, lost on restart* | **required** |
-| `UPI_SERVER_KEY_ID` | id of the current key (bound into GCM as AAD) | `k1` | e.g. `2026-12` |
-| `UPI_RETIRED_PRIVATE_KEYS` | `kid:base64,kid2:base64` keys kept only to decrypt in-flight packets | empty | during rotation |
-| `UPI_ADMIN_TOKEN` | guards admin endpoints (`X-Admin-Token` header) | *empty → admin endpoints open* | **required, ≥ 32 chars** |
-| `UPI_DEMO_ENABLED` | demo accounts, simulator and `/api/demo/*` | `true` | **must be `false`** |
-| `UPI_DB_URL` / `UPI_DB_USER` / `UPI_DB_PASSWORD` | database | in-memory H2 | your database |
+**Nothing secret is stored in the repository.** Secrets come from environment variables (see [`.env.example`](.env.example)); `.env`, `*.pem`, `*.key` etc. are git-ignored, and `SecretHygieneTest` fails the build if a key-like blob is committed. For Docker, `scripts/generate-env.sh` writes a `.env` with random secrets (mode 600, never overwrites).
 
-Generate values:
+### Profiles
+
+| Profile | Selected with | Database | Redis / Kafka | Intended use |
+|---|---|---|---|---|
+| `dev` (default; no profile needed) | nothing | in-memory H2 (or any DB via `UPI_DB_*`) | off | local development, the demo dashboard |
+| `test` | `@ActiveProfiles("test")` | in-memory H2 | off | automated tests |
+| `prod` | `SPRING_PROFILES_ACTIVE=prod` | **PostgreSQL only** (`UPI_DB_URL/USER/PASSWORD` have **no defaults**) | on | production-like deployments |
+
+`prod` forces `upi.security.environment=prod`, disables the demo, and the application **refuses to start** if a secret is missing, a database is H2, the admin token is weak, or demo mode is on (`SecuritySettings`, `KeyRing`). Error messages name the *variable*, never its value.
+
+### Environment variables
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `SPRING_PROFILES_ACTIVE` | `dev` / `test` / `prod` | `dev` |
+| `UPI_DB_URL`, `UPI_DB_USER`, `UPI_DB_PASSWORD` | database | H2 in dev; **required** in prod |
+| `UPI_DB_POOL_SIZE` | Hikari pool size | `10` |
+| `UPI_ADMIN_TOKEN` | guards admin endpoints (`X-Admin-Token`) | empty (open in dev); **required, >= 32 chars** in prod |
+| `UPI_DEMO_ENABLED` | demo accounts/simulator | `true` (dev); must be `false` in prod |
+| `UPI_KEY_PROVIDER` | `env` or `vault` | `env` (dev), `vault` (prod profile) |
+| `UPI_SERVER_KEY_ID`, `UPI_SERVER_PRIVATE_KEY`, `UPI_RETIRED_PRIVATE_KEYS` | server RSA key (base64 **PKCS#8**) when provider = `env` | ephemeral key in dev |
+| `VAULT_ADDR`, `VAULT_TOKEN` or `VAULT_ROLE_ID`+`VAULT_SECRET_ID`, `VAULT_NAMESPACE`, `UPI_VAULT_KEY_PATH` | Vault provider | -- |
+| `UPI_REDIS_ENABLED`, `UPI_REDIS_HOST`, `UPI_REDIS_PORT`, `UPI_REDIS_PASSWORD`, `UPI_REDIS_SSL` | Redis | off in dev; host/password **required** in prod |
+| `UPI_EVENTS_ENABLED`, `UPI_EVENTS_CONSUMER_ENABLED`, `UPI_KAFKA_BOOTSTRAP_SERVERS`, `UPI_KAFKA_CREATE_TOPICS`, `UPI_KAFKA_REPLICAS` | outbox + Kafka | off in dev; on in prod (bootstrap servers **required**) |
+| `UPI_MANAGEMENT_PORT` | Actuator port | `8081` |
+| `UPI_TRACING_SAMPLING`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | OpenTelemetry tracing | `0.0` (off) |
+
+Generate secrets (note the `pkcs8` step: on OpenSSL 3.x `genpkey -outform DER` alone writes PKCS#1, which the app rejects with a message telling you how to fix it):
 
 ```bash
-openssl rand -base64 48                                                    # UPI_ADMIN_TOKEN
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | openssl pkcs8 -topk8 -nocrypt -outform DER | base64 | tr -d '\n'   # UPI_SERVER_PRIVATE_KEY (must be PKCS#8)
+openssl rand -base64 48 | tr -d '\n/+='                                                            # UPI_ADMIN_TOKEN
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | openssl pkcs8 -topk8 -nocrypt -outform DER | base64 | tr -d '\n'   # UPI_SERVER_PRIVATE_KEY
 ```
 
-**Fail-safe startup.** With `UPI_ENV=prod` the application **refuses to start** if the private key or a strong admin token is missing, or if the demo is enabled (`SecuritySettings`, `KeyRing`). Error messages name the *variable*, never its value, and carry no cause that could echo key material. In dev, a missing key produces an ephemeral key and a loud warning.
-
-**Dashboard + admin token.** In dev with no `UPI_ADMIN_TOKEN` the dashboard works out of the box. If you set a token, the dashboard's own API calls need the `X-Admin-Token` header, so use it with `curl` or add the header to the page.
-
-**H2 console** is **off** by default (it is a direct database back door). Enable it only for local debugging with `-Dspring.h2.console.enabled=true`.
-
-**Key rotation procedure** (manual): generate a new key → set it as `UPI_SERVER_PRIVATE_KEY` with a new `UPI_SERVER_KEY_ID` → move the old one into `UPI_RETIRED_PRIVATE_KEYS` → after the maximum packet age (default 24 h) has passed, remove the old key. Packets carry their key id, so in-flight packets keep decrypting.
+**Dashboard + admin token.** In dev with no `UPI_ADMIN_TOKEN` the dashboard works out of the box. If you set a token, the dashboard's own API calls need the `X-Admin-Token` header.
 
 ---
 
 ## Architecture
 
 ```
- sender phone (offline)                        mesh (untrusted phones)                    backend
-┌──────────────────────────┐                ┌───────────────────────────┐        ┌──────────────────────────────────┐
-│ PaymentInstruction       │                │ gossip packets between    │        │ POST /api/bridge/ingest          │
-│  sender, receiver,       │   MeshPacket   │ phones; they can see only │  4G    │  rate limit → ingestion pipeline │
-│  amount, nonce, signedAt │ ─────────────▶ │ ciphertext + keyId        │ ─────▶ │  → settlement (1 DB transaction) │
-│  + Ed25519 SIGNATURE     │ (RSA-OAEP +    │ (cannot read or modify    │ bridge │  → audit events → response       │
-│ encrypted for server key │  AES-256-GCM)  │  without detection)       │ node   └──────────────────────────────────┘
-└──────────────────────────┘                └───────────────────────────┘
-```
+ sender phone (offline)             mesh (untrusted phones)                   backend (this repo)
+┌────────────────────────┐        ┌──────────────────────┐        ┌──────────────────────────────────────────────┐
+│ signed + encrypted     │ gossip │ can see only         │  4G    │ POST /api/bridge/ingest                      │
+│ PaymentInstruction     │ ─────▶ │ ciphertext + keyId   │ ─────▶ │   rate limit ──(Redis, shared)               │
+│ (Ed25519, RSA-OAEP,    │        │ cannot read or alter │ bridge │   authenticate + dedupe + validate           │
+│  AES-256-GCM)          │        │ without detection    │        │   ONE PostgreSQL transaction:                │
+└────────────────────────┘        └──────────────────────┘        │     lock accounts → insert tx → debit/credit │
+                                                                  │     → audit rows → OUTBOX event              │
+                                                                  └───────────────┬──────────────────────────────┘
+                                                                                  │ commit (PostgreSQL = source of truth)
+                                         ┌────────────────────────────────────────┴───────────────┐
+                                         │ outbox relay (background, retries, SKIP LOCKED)        │
+                                         └────────────────────────┬───────────────────────────────┘
+                                                                  ▼
+                                                        Kafka topic payments.events ──▶ consumer (idempotent) ──▶ notifications
+                                                                  │ poison / repeated failure
+                                                                  ▼
+                                                        payments.events.DLT (dead letters)
 
-Stack: Spring Boot 3 / Java 17, Spring Data JPA, Flyway, H2 (default) — any SQL database with row locks and `CHECK`/`UNIQUE` constraints works.
+ Cross-cutting: Actuator + Prometheus + OpenTelemetry · Flyway migrations · Vault/env key provider · request ids
+```
 
 | Package | Role |
 |---|---|
-| `core` | Pure Java, no Spring: `TransactionStatus` + `TransactionStateMachine`, `PaymentSigner` (Ed25519), `PaymentValidator`, `FreshnessPolicy`, `OpsMetrics`, `InputSanitizer` |
-| `crypto` | `HybridCryptoService` (RSA-OAEP + AES-256-GCM), `KeyRing` (key loading, ids, rotation), `ServerKeyHolder` |
-| `ratelimit` | `RateLimiter` interface, `InMemoryRateLimiter`, `FailureLockout` (exponential backoff), `AbuseProtection` facade |
-| `service` | `BridgeIngestionService` (the pipeline), `SettlementService` (the money path), `IdempotencyService`, `AuditService`, `DemoService`, mesh simulator |
-| `api` | `GlobalExceptionHandler` + `ApiError`/`ErrorCode`, `RequestContextFilter` (request ids, access log), `RateLimitInterceptor`, `AdminAuthInterceptor` |
-| `model` | JPA entities and repositories (`Account`, `Transaction`, `AuditEvent`) |
-| `controller` | REST endpoints and the dashboard |
-| `resources/db/migration` | Flyway migrations `V1` (baseline) and `V2` (integrity, idempotency, audit) |
+| `core` | Pure Java, no Spring: `PaymentSigner` (Ed25519), `PaymentValidator`, `FreshnessPolicy`, `TransactionStateMachine`, `OpsMetrics`, `Masking`, `InputSanitizer` |
+| `crypto` | `HybridCryptoService` (RSA-OAEP + AES-256-GCM), `KeyRing`, key sources (`EnvKeyMaterialSource`, `VaultKeyMaterialSource`), `RefreshableKeyProvider`, `ServerKeyHolder` |
+| `ratelimit` | `RateLimiter`/`FailureTracker` interfaces; in-memory, Redis (Lua) and resilient (fallback + circuit breaker) implementations; `AbuseProtection` |
+| `service` | `BridgeIngestionService` (the pipeline), `SettlementService` (the money path), `IdempotencyService`, `AuditService`, demo + mesh simulator |
+| `events` | transactional outbox: `OutboxWriter`, `OutboxRelay` (pure logic), JPA store, Kafka sender/consumer, `PaymentEventHandler` (idempotent) |
+| `observability` | Micrometer bridge, metric naming, outbox gauges |
+| `api` | error handling (`ApiError`/`ErrorCode`), request-id filter, rate-limit and admin interceptors |
+| `model` | JPA entities and repositories |
+| `resources/db/migration` | Flyway `V1` baseline, `V2` integrity/idempotency/audit, `V3` outbox + consumer idempotency |
 
-Pure-Java core classes are deliberately Spring-free so the security-critical logic can be unit-tested in isolation.
+---
+
+## Why each technology exists
+
+Every component answers one concrete problem. If a component cannot be justified this way, it should not be in the system.
+
+| Technology | The problem it solves here | What it deliberately does NOT do |
+|---|---|---|
+| **PostgreSQL** | The **authoritative, transactional** state: balances, payments, idempotency keys, audit trail, outbox. ACID transactions, row locks, `UNIQUE`/`CHECK`/`FOREIGN KEY` constraints enforce financial invariants in the database itself | -- |
+| **Redis** | **Ephemeral, shared, low-latency** state: rate-limit counters and lockout state that all instances must see | Never holds balances, payments, idempotency or replay records. Losing it loses nothing that matters |
+| **Kafka** | **Asynchronous** fan-out of "payment settled/rejected" events to other services (notifications, analytics) without coupling them to the payment path | Never on the critical settlement path. A broker outage cannot fail or roll back a payment |
+| **Transactional outbox** | **Reliable** DB-to-Kafka publishing. Solves the *dual-write problem* (see below) | Does not give exactly-once delivery; it gives at-least-once, so consumers are idempotent |
+| **Flyway** | **Versioned, repeatable schema changes**, tested on H2 and PostgreSQL, no manual DDL in production | -- |
+| **Docker / Compose** | **Reproducible environment**: the same stack on a laptop and in CI | Not a deployment system |
+| **Actuator + Prometheus** | **Metrics and health**: payment outcomes, idempotency hits, rate-limit rejections, outbox lag, JVM, pool, HTTP latency | Does not log or expose payment data |
+| **OpenTelemetry** | **Distributed tracing** across the request, the outbox relay and the Kafka consumer (context travels in Kafka headers) | Off by default (sampling 0.0) |
+| **Vault (key provider)** | **Key management**: the server private key is not an environment variable; rotation without restart | The crypto algorithms are unchanged |
+| **GitHub Actions** | **Every push is built and fully tested**, the image is built, the stack is smoke-tested | Does not deploy anything |
+
+### PostgreSQL vs Redis vs Kafka: who owns what
+
+| Data | Lives in | Why |
+|---|---|---|
+| Account balances, transactions, status | PostgreSQL | must be durable, consistent and constrained |
+| Idempotency keys, nonces (replay protection) | PostgreSQL (`UNIQUE` constraints) | must never be forgotten and must be race-free |
+| Audit trail, outbox, processed-event markers | PostgreSQL | written atomically with the state change they describe |
+| Rate-limit counters, lockout state | Redis (TTL on every key) | shared across instances, disposable, fast |
+| "A payment was settled" notifications to other systems | Kafka (fed from the outbox) | decoupled, replayable, asynchronous |
 
 ---
 
-## Transaction flow
+## Complete payment request flow
 
 ```
-Request (POST /api/bridge/ingest)
- → Per-IP rate limit + lockout check (HTTP 429)                    RateLimitInterceptor
- → Request id assigned, size/format validation (HTTP 400/422)      RequestContextFilter, Bean Validation
- → Idempotency fast path: packet hash already processed?           → return ORIGINAL result
- → Decrypt: RSA-OAEP unwrap + AES-GCM tag check (INTEGRITY)        → HTTP 400 on any failure
- → Payload format validation                                       → HTTP 422
- → Signature verification (AUTHENTICATION)                         → HTTP 401
- → Replay check: timestamp window                                  → HTTP 422
- → Per-sender rate limit (authenticated senders only)              → HTTP 429
- → Business validation (amount range, self-transfer)               → HTTP 422
- → Idempotency check by payment id (sender, nonce)                 → same content: original result; different: HTTP 409
- → DB transaction ──────────────────────────────────────────────────────────────────────────┐
-     INSERT transaction (UNIQUE constraints arbitrate concurrent duplicates)                 │
-     SELECT … FOR UPDATE on both accounts, sorted by VPA (no deadlock)                       │
-     Atomic conditional debit (WHERE balance >= amount)  →  insufficient: REJECTED           │
-     Credit receiver                                                                        │
-     State machine: AUTHENTICATED→VALIDATED→PROCESSING→SETTLED/REJECTED, audit row per step │
-   COMMIT (or ROLLBACK of everything) ◀──────────────────────────────────────────────────────┘
- → Response (SETTLED | REJECTED | DUPLICATE_DROPPED) with request id
+Request  POST /api/bridge/ingest
+ 1  Per-IP rate limit + failed-attempt lockout (Redis; local fallback)        -> 429 + Retry-After
+ 2  Request id, size/format validation                                         -> 400 / 422
+ 3  Idempotency fast path: packet hash already processed?                      -> original result (200)
+ 4  Decrypt: RSA-OAEP unwrap + AES-GCM tag check            (INTEGRITY)        -> 400
+ 5  Payload format validation                                                  -> 422
+ 6  Ed25519 signature check vs the sender's registered key  (AUTHENTICATION)   -> 401
+ 7  Replay check: timestamp window                                             -> 422
+ 8  Per-sender rate limit (authenticated senders only)                         -> 429
+ 9  Business validation (amount range, self-transfer)                          -> 422
+10  Idempotency by payment id (sender, nonce): same content = original, different = 409
+11  ONE PostgreSQL transaction:
+      a. SELECT ... FOR UPDATE on both accounts, sorted by VPA (no deadlock)
+      b. INSERT transaction row -> UNIQUE(packet_hash) and UNIQUE(sender, nonce) pick the winner of any race
+      c. state machine: AUTHENTICATED -> VALIDATED -> PROCESSING
+      d. atomic conditional debit (WHERE balance >= amount); insufficient funds -> REJECTED (committed)
+      e. credit the receiver
+      f. state machine -> SETTLED, audit rows for every step
+      g. INSERT outbox event (PaymentSettled / PaymentRejected)       <- same transaction, Propagation.MANDATORY
+    COMMIT, or ROLLBACK of everything
+12  Response: SETTLED | REJECTED | DUPLICATE_DROPPED (+ request id)
+
+Later, asynchronously and independently of the response:
+13  Outbox relay claims pending rows (FOR UPDATE SKIP LOCKED) -> publishes to Kafka -> marks PUBLISHED
+14  Consumer: processed_events check -> notifications + marker in ONE transaction -> offset commit
 ```
 
-Nothing is "claimed" before the commit. A failure at any point leaves the system exactly as it was, so the client may always retry the same request.
+Nothing is "claimed" before step 11 commits, so a failure at any earlier point leaves the system exactly as it was and the client can retry the same request. Steps 13-14 can fail, lag or repeat without touching step 11's result.
 
----
+> **Why accounts are locked *before* the insert (step 11a before 11b).** Found by running the ledger tests on a real PostgreSQL: inserting a row with a foreign key to `accounts` takes `FOR KEY SHARE` locks on those account rows. If two transactions insert first and lock second, each holds a key-share lock that the other's `FOR UPDATE` must wait for, and PostgreSQL reports `deadlock detected`. H2 does not behave this way, so the earlier H2-only tests passed. Locking first (in sorted order) removes the cycle.
+
 
 ## Security design
 
@@ -277,13 +352,13 @@ Canonical string (domain-separated, newline-delimited): `UPI-MESH-PAYMENT-V1 \n 
 
 Implemented in `SettlementService`, using the database as the arbiter:
 
-1. **Unique constraints** decide races between identical requests (`packet_hash`, `(sender_vpa, nonce)`); the loser's transaction rolls back and it is answered with the winner's result.
-2. **Row locks** (`SELECT … FOR UPDATE`) on both accounts, always in sorted VPA order, so concurrent A→B and B→A transfers cannot deadlock.
-3. **Atomic conditional debit**: `UPDATE … SET balance = balance - :amt WHERE balance >= :amt`. The check and the write are one statement; `0` rows updated means insufficient funds.
+1. **Row locks** (`SELECT ... FOR UPDATE`) on both accounts, always in sorted VPA order, **before** anything else is written: concurrent A->B and B->A transfers cannot deadlock. (The order matters on PostgreSQL, see the note in the payment flow.)
+2. **Unique constraints** decide races between identical requests (`packet_hash`, `(sender_vpa, nonce)`); the loser's transaction rolls back and it is answered with the winner's result.
+3. **Atomic conditional debit**: `UPDATE ... SET balance = balance - :amt WHERE balance >= :amt`. The check and the write are one statement; `0` rows updated means insufficient funds.
 4. **`CHECK (balance >= 0)`** in the schema as the last line of defence. (Mutation-tested: removing the conditional guard makes the SQL-level tests fail, and the CHECK constraint is what stops the overdraft.)
-5. **Atomicity**: debit, credit, status and audit rows commit or roll back together.
+5. **Atomicity**: debit, credit, status, audit rows and the outbox event commit or roll back together.
 
-Race audit summary: balance races → 2,3,4; duplicate creation → 1; replay races → 1 (same constraint); lost updates → row locks + `@Version` on accounts; transaction-state races → the state machine plus the fact that a transaction row is only mutated by the one thread that inserted it. There are no OTP/login endpoints in this project, so there is no OTP-attempt race to guard.
+Race audit summary: balance races -> 1,3,4; duplicate creation -> 2; replay races -> 2 (same constraint); lost updates -> row locks + `@Version`; transaction-state races -> the state machine plus the fact that a transaction row is only mutated by the one thread that inserted it. There are no OTP/login endpoints in this project, so there is no OTP-attempt race to guard.
 
 ### Explicit state machine
 
@@ -302,7 +377,7 @@ Race audit summary: balance races → 2,3,4; duplicate creation → 1; replay ra
 | Failed ingest attempts per IP (bad ciphertext/signature/format) | 20 per 5 min ⇒ lockout 30 s, doubling to 15 min | 429 |
 | Wrong admin token per IP | 5 per 5 min ⇒ lockout with the same backoff | 429 (even with the right token while locked) |
 
-`/api/health` is never throttled. The client IP is `getRemoteAddr()`; `X-Forwarded-For` is **not** trusted (clients can forge it). **This limiter is in-process memory and therefore single-instance only**: see [Production scaling](#production-scaling-implemented-now-vs-future).
+`/api/health` is never throttled. The client IP is `getRemoteAddr()`; `X-Forwarded-For` is **not** trusted (clients can forge it). **Where the counters live:** with `upi.redis.enabled=true` (the `prod` profile) in **Redis**, so all instances share one limit; otherwise in process memory (single instance). If Redis is unavailable the limiters fall back to local memory behind a circuit breaker. See [Redis responsibilities](#redis-responsibilities).
 
 ### Authorization of the API
 
@@ -330,7 +405,185 @@ Business outcomes are HTTP 200 with an `outcome`: `SETTLED`, `REJECTED` (e.g. in
 - `audit_events` rows (ids, states, reason **codes**, request id, bridge id; never ciphertext, keys, PINs, plaintext or tokens). State-change events are written **in the same DB transaction** as the state change. Non-state events (duplicates, replays, bad signatures, rate limits, failures whose main transaction rolled back) are written independently so they survive rollbacks.
 - They answer: *why did it fail* (`reason_code`), *was it retried* (`DUPLICATE_DETECTED`), *was it replayed* (`NONCE_REUSE_CONFLICT`, `SIGNATURE_INVALID`, `STALE_PACKET`), *how did it change state* (`STATE_TRANSITION` with from/to).
 - Every request has an `X-Request-Id` (a client value is accepted only if it is a safe identifier), present in the MDC on every log line, the response header, audit rows and error bodies.
-- Structured `key=value` logs: operation, outcome, transaction id, abbreviated packet hash, bridge id, latency. `GET /api/metrics` (admin) exposes in-process counters and latencies. `GET /api/health` checks the database (503 if down).
+- Structured `key=value` logs: operation, outcome, transaction id, abbreviated packet hash, bridge id, latency. `GET /api/metrics` (admin) exposes in-process counters and latencies. `GET /api/health` checks the database (503 if down). Prometheus metrics, health probes and tracing are described in [Observability](#observability).
+
+---
+
+
+---
+
+## Idempotency, concurrency and replay protection
+
+| | Mechanism | Where it is enforced |
+|---|---|---|
+| **Idempotency** (the same request must not apply twice) | Two keys, both `UNIQUE` in PostgreSQL: the packet hash and `(sender, nonce)`. The loser of a race gets a constraint violation, rolls back, and is answered with the winner's result | `SettlementService`, `BridgeIngestionService`, `V1/V2` |
+| **Concurrency control** (two *different* payments must not overspend) | Row locks in sorted order + atomic conditional `UPDATE ... WHERE balance >= amount` + `CHECK (balance >= 0)`; optimistic `@Version` as a backstop | `SettlementService`, `AccountRepository` |
+| **Replay protection** (an old/captured request must not be re-run) | Ed25519 signature over the payment fields (incl. nonce and timestamp), freshness window, permanent `UNIQUE(sender, nonce)`; nonce reuse with different content = `409` + audit event | `PaymentSigner`, `FreshnessPolicy`, `transactions` table |
+
+Idempotency and concurrency control are **different problems**. Idempotency answers "have I already done *this exact* request?" (retries, duplicates). Concurrency control answers "can *two different* requests, running at the same time, corrupt shared state?" (a balance). A system needs both: ten identical requests must settle once (idempotency); two *different* ₹800 payments from ₹1000 must not both succeed (locking + atomic debit).
+
+**Optimistic vs pessimistic locking.** Settlement uses *pessimistic* row locks because contention on one account is expected and a retry-on-conflict loop would add latency and complexity for a financial write. `@Version` (optimistic) remains on `Account` and `Transaction` as a safety net against any code path that bypasses the locks (`PostgresPaymentFlowTest` asserts that a stale write is rejected; it needs Docker/PostgreSQL and has not been executed by the author, see the verification status).
+
+---
+
+## Database architecture
+
+Flyway owns the schema (`spring.jpa.hibernate.ddl-auto=none`); there is no manual DDL.
+
+| Migration | Adds |
+|---|---|
+| `V1__baseline_schema.sql` | `accounts`, `transactions`, `UNIQUE(packet_hash)` (the schema of the original prototype) |
+| `V2__integrity_idempotency_audit.sql` | `UNIQUE(sender_vpa, nonce)`, foreign keys, `CHECK`s (`balance >= 0`, `amount > 0`, no self-transfer, valid status), indexes, `audit_events`, device public key; legacy rows are back-filled before `NOT NULL` is added |
+| `V3__outbox_and_consumer_idempotency.sql` | `outbox_events` (unique `event_id`, status/attempt `CHECK`s, polling index), `processed_events` (`PRIMARY KEY (consumer, event_id)`), `payment_notifications` |
+
+* **Verified on both engines.** `AbstractLedgerContract` runs the real migrations and the settlement/outbox SQL protocol against H2 **and** PostgreSQL 16 (constraints, rollback, the 800+800 race, deadlock freedom, `SKIP LOCKED`, atomic payment+outbox).
+* **Migration safety.** Columns are added nullable, back-filled, then constrained. The new `CHECK`/`FOREIGN KEY` constraints fail on data that already violates them; the pre-flight queries are in the header of `V2`. `prod` sets `baseline-on-migrate=false`, so an unversioned production schema is never silently adopted.
+* **Connection safety (prod).** Hikari bounded pool; `lock_timeout=10s`, `statement_timeout=30s`, `idle_in_transaction_session_timeout=60s` are set on every connection, so a stuck session cannot hold row locks forever.
+* H2 remains for dev/test only; the `prod` profile refuses an H2 URL.
+
+---
+
+## Redis responsibilities
+
+Redis is used for **one thing**: state that is shared by all instances, expendable, and latency-sensitive. Each use case, and why Redis is the right place for it:
+
+| Use case | Why Redis | TTL |
+|---|---|---|
+| **Per-IP and per-sender rate limits** (fixed window, one atomic Lua call: `INCR` + `PEXPIRE` + `PTTL`) | With N instances an in-memory limiter allows N x the limit. A shared counter enforces ONE limit. Proven by `RedisLimitersContractTest` (two instances share one limit; 16 threads never exceed it) | the window length |
+| **Failed-attempt lockout with exponential backoff** (admin token guessing, invalid packets) | A brute-forcer must not escape a lock by hitting another instance | lock duration; level counter `window + max lock` |
+
+**Considered and rejected:** caching duplicate results or nonces in Redis. The authoritative record must be PostgreSQL (a Redis restart would forget nonces and re-open the replay window), and the indexed lookup is cheap, so a cache would add staleness risk for little gain. Likewise balances, sessions/JWTs (there are none), and settlement state never go to Redis.
+
+**Bounded growth.** Every key is created with a TTL; the Lua script repairs a counter that somehow lost its expiry; the compose Redis runs with `maxmemory 128mb` and `volatile-ttl` eviction and no persistence.
+
+**If Redis is down or slow.** The request is never failed and never left unprotected: `ResilientRateLimiter`/`ResilientFailureTracker` fall back to the in-memory limiter behind a circuit breaker (Redis is skipped for 5 s after an error, then probed). During an outage limits are per-instance (effectively N x the limit): degraded, not absent. Short client timeouts (200 ms) keep a stalled Redis from stalling payments. Alert: `upi_redis_fallbacks_total`.
+
+---
+
+## Kafka and the transactional outbox
+
+### The dual-write problem
+
+A payment must (1) update PostgreSQL and (2) tell other services via Kafka. These are two separate systems with no shared transaction:
+
+```
+  write DB, then publish to Kafka    DB commits, process dies before publishing   -> event lost: money moved, nobody was told
+  publish to Kafka, then write DB    Kafka accepts, DB write fails                -> event for a payment that never happened
+  publish inside the DB transaction  Kafka outage                                 -> payments fail because a notification broker is down
+```
+
+### The transactional outbox
+
+The event is written to a table **in the same database transaction** as the payment. A separate relay then publishes it:
+
+```
+payment transaction:  update balances + INSERT outbox_events   ── one commit: both exist or neither does
+relay (background):   SELECT pending ... FOR UPDATE SKIP LOCKED  ->  send to Kafka, wait for ack  ->  mark PUBLISHED
+```
+
+* The event cannot be lost (it is as durable as the payment) and cannot describe a payment that was rolled back.
+* `JpaOutboxWriter` uses `Propagation.MANDATORY`: writing an event outside a transaction throws, so the atomicity cannot be bypassed by mistake.
+* **Delivery is at-least-once.** If the relay crashes after Kafka acknowledged but before its commit, the event is sent again. Therefore **consumers are idempotent**: `PaymentEventHandler` writes its side effect and a `processed_events` marker in one transaction, so a duplicate is a no-op, a concurrent duplicate rolls back, and a failure marks nothing.
+* **Kafka down** is a non-event for payments: the relay pauses with exponential backoff (2 s to 60 s) *without* charging the event an attempt, so an outage of any length never dead-letters anything. A *permanently* failing event (e.g. too large) is retried with backoff and moved to `FAILED` after 5 attempts without blocking the others; an operator re-queues with `POST /api/admin/outbox/requeue-failed`.
+* **Several instances** can run the relay at once: `SKIP LOCKED` gives each a disjoint batch and a crashed relay's rows become claimable again.
+* **Poison messages** on the consumer side go straight to the dead-letter topic `payments.events.DLT`; transient failures are retried 3 times first.
+* The message key is the payment id (ordering per payment); the event carries ids, amount and status, **no ciphertext, signature or keys**. It does contain the two VPAs, so treat the topic as personal data (ACLs, TLS).
+
+Monitor with `upi_outbox_pending`, `upi_outbox_failed`, `upi_outbox_oldest_pending_seconds`.
+
+---
+
+## Observability
+
+* **Health.** `GET :8081/actuator/health/liveness` and `/readiness` (readiness includes the database). The public API also has `GET /api/health`.
+* **Metrics.** `GET :8081/actuator/prometheus`. Application series: `upi_payments_total{outcome}`, `upi_ingest_rejections_total{reason}`, `upi_idempotency_hits_total`, `upi_replay_conflicts_total`, `upi_ratelimit_rejections_total{endpoint}`, `upi_redis_fallbacks_total`, `upi_outbox_events_total{result}`, `upi_outbox_pending|failed|oldest_pending_seconds`, `upi_consumer_events_total{result}`, `upi_key_refresh_total{result}`, `upi_ingest_latency_seconds`, `upi_errors_total{type}`. Framework series come for free: `http_server_requests_seconds` (API latency histogram), Hikari pool, JVM, Kafka client metrics.
+* **Tracing.** OpenTelemetry via Micrometer Tracing, **off by default** (`UPI_TRACING_SAMPLING=0.0`). With sampling on, the trace context is carried through Kafka headers, so *request -> outbox relay -> consumer* is one trace. `traceId` and `requestId` are on every log line.
+* **Logs.** One structured `key=value` line per event (`event=ingest outcome=SETTLED txId=42 ...`). `LogHygieneTest` statically forbids passing secret-bearing variables (keys, tokens, ciphertext, signatures, payloads) to a logger; VPAs are masked (`a***e@demo`) and hashes abbreviated.
+* **Separation.** Business code only talks to `OpsMetrics`; `MicrometerMetricsSink` is the single adapter to Micrometer, and a failing metrics backend can never break a payment.
+* **Management port.** Actuator runs on its **own port (8081)**, exposes only `health,info,prometheus`, and is **not published** by Docker. Do not expose it publicly.
+
+Try it: `docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d --build`, then Prometheus at http://localhost:9090 (alert rules in `ops/prometheus/alerts.yml`) and Jaeger at http://localhost:16686. See `docs/OBSERVABILITY.md`.
+
+---
+
+## Key management
+
+The cryptographic algorithms are unchanged (AES-256-GCM, RSA-OAEP-SHA256, Ed25519). What changed is **where keys come from**: a `KeyMaterialSource` abstraction with two implementations.
+
+| Provider | Use | Key lives in |
+|---|---|---|
+| `env` | dev, tests, the local Docker stack | an environment variable (ephemeral key if unset in dev) |
+| `vault` | production | HashiCorp Vault KV v2, fetched over TLS with a token or AppRole; refreshed every 5 min so **rotation needs no restart** |
+
+Highlights: production never generates or defaults a key; `https://` is mandatory for Vault in prod; redirects are not followed; Vault failures at startup abort the boot, while a later refresh failure keeps the previous keys; key material is redacted in `toString()` and never appears in exceptions or logs. Details, ownership and the rotation runbook are in **[docs/KEY_MANAGEMENT.md](docs/KEY_MANAGEMENT.md)**.
+
+| Concept | Meaning | Here |
+|---|---|---|
+| **Encryption** | hide data from anyone without the key; reversible | AES-256-GCM encrypts the payment, RSA-OAEP wraps the AES key |
+| **Signing** | prove who created data and that it was not altered; anyone with the public key can verify | Ed25519 by the sender's device over the canonical payment fields |
+| **Hashing** | one-way fingerprint, no key | SHA-256 of the ciphertext (idempotency key) and of the payment intent |
+| **Key management** | generating, storing, distributing, using and destroying keys safely | `KeyMaterialSource`, Vault, `KeyRing` |
+| **Key rotation** | replacing a key on a schedule or after a suspected leak without losing in-flight data | key ids in the packet (bound into GCM as AAD), `retired_keys`, `RefreshableKeyProvider` |
+
+---
+
+## Docker
+
+```bash
+scripts/generate-env.sh                       # once: creates .env with random secrets (never committed)
+docker compose up -d --build                  # app + PostgreSQL + Redis + Kafka (prod profile)
+docker compose ps                             # all services should become "healthy"
+docker compose logs -f app                    # follow the application log
+docker compose down                           # stop (data in the postgres-data volume is kept)
+docker compose down -v                        # stop and DELETE the database volume
+```
+
+* **Services.** `postgres` (persistent volume), `redis` (password, no persistence, `maxmemory 128mb`), `kafka` (single-node KRaft), `app` (multi-stage image, non-root, JRE only).
+* **Start-up order.** `app` waits for all three dependencies to be *healthy* (`pg_isready`, `redis-cli ping`, Kafka API versions). The app's own health check is the readiness probe (readiness includes the database).
+* **Secrets.** None in the Dockerfile or compose files. Every credential is read from `.env`; compose aborts with a clear message if one is missing.
+* **Ports.** Only `8080` (API) is published. PostgreSQL, Redis, Kafka and the management port `8081` are reachable only inside the compose network.
+* **Demo on real infrastructure:** `docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --build` then http://localhost:8080 (dev profile + demo + real Postgres/Redis/Kafka; **never expose it publicly**).
+* **Observability overlay:** `-f docker-compose.observability.yml` adds Prometheus and Jaeger (bound to localhost).
+* **Local-only still works:** `./mvnw spring-boot:run` needs none of this.
+* **Tests with Docker:** `./mvnw test` starts throw-away PostgreSQL, Redis and Kafka containers automatically (Testcontainers) when Docker is available; without Docker those tests are skipped, not failed.
+* The local stack uses the `env` key provider so it runs anywhere; for real production use `UPI_KEY_PROVIDER=vault`.
+
+---
+
+## CI/CD
+
+`.github/workflows/ci.yml` runs on **every push and pull request** (no secrets needed):
+
+1. **build-and-test**: Java 17 (Temurin), Maven dependency cache, `./mvnw verify` (compiles, runs *all* tests including the Testcontainers PostgreSQL/Redis/Kafka tests, packages the jar). A failing test fails the pipeline; reports and the jar are uploaded as artifacts.
+2. **static-checks**: shell scripts parse, all compose files validate, no `.env`/key files are tracked.
+3. **docker-image**: builds the image (cached) and checks that the production image **refuses to start** without configuration.
+4. **compose-smoke**: generates throw-away secrets, brings up the *whole* stack, waits for every health check, calls `/api/health` and asserts that the admin API answers `401` without a token.
+
+`release.yml` is **manual only** (`workflow_dispatch`): it re-runs the tests and publishes an image to GHCR. Nothing is deployed anywhere automatically. `dependabot.yml` keeps Maven, Actions and Docker dependencies current.
+
+---
+
+## Testing strategy and verification status
+
+**Layers:** pure unit tests (crypto, signatures, state machine, rate limiting, outbox relay, consumer, key providers) -> database contract tests run on **both** H2 and real PostgreSQL (constraints, locking, concurrency, outbox claims) -> Redis contract tests against a real Redis -> Spring integration tests (full wiring) -> Kafka end-to-end tests with a real broker. Concurrency tests use start gates and exact assertions, time-based tests use injected clocks or polling (never fixed sleeps).
+
+| Area | Representative tests |
+|---|---|
+| Security | `PaymentSignerTest`, `ReplayProtectionTest`, `ApiSecurityTest`, `ApiAdminLockoutTest`, `VaultKeyMaterialSourceTest` (key-provider failures), `SecretHygieneTest`, `LogHygieneTest` |
+| Idempotency | `PaymentIdempotencyTest`, `PipelineLogicTest` (20 racing duplicates), contract tests (10 concurrent duplicates -> 1 row) |
+| Concurrency | `DoubleSpendConcurrencyTest`, `PostgresPaymentFlowTest` (800+800, deadlock freedom, optimistic locking), contract tests (40-way overspend) |
+| Database | `LedgerContractH2Test` + `LedgerContractPostgresTest` (migrations, constraints, rollback, `SKIP LOCKED`, atomic outbox) |
+| Redis | `RedisLimitersContractTest` (shared limit across instances, TTL, lockout backoff), `ResilientLimitersTest` (outage + circuit breaker) |
+| Kafka / outbox | `OutboxRelayTest` (retry, outage, poison, redelivery), `PaymentEventHandlerTest` (duplicate, failure), `OutboxFlowTest` (atomicity, Kafka down), `KafkaEndToEndTest` (real broker, duplicates, DLT) |
+| API | `ApiSecurityTest` (400/401/404/405/409/422), `ApiRateLimitTest` (429) |
+
+### Verification status: read this
+
+This work was developed in a sandbox **without Maven Central, Docker, or Kafka**. What was and was not executed there:
+
+* **Executed (JUnit 5, JDK 21, real servers): 202 tests, all passing.** Everything that does not need Spring Boot: crypto, signatures, state machine, rate limiting, the outbox relay and idempotent consumer logic, key providers (against an in-process fake Vault), metric naming, secret/log hygiene, **plus the ledger/outbox contract against H2 and a real PostgreSQL 16, and the Redis limiters against a real Redis 7.** The real service classes (`BridgeIngestionService`, `SettlementService`, ...) were also executed against in-memory repository fakes.
+* **Type-checked only (against hand-written stubs), NOT executed: ** all `@SpringBootTest` classes, `ProductionStartupTest`, `OutboxFlowTest`, `PostgresPaymentFlowTest`, `KafkaEndToEndTest`, the Kafka/Redis/Spring wiring, the Dockerfile and compose files. Stub type-checking proves the code compiles against the API shapes I assumed, not that Spring/Hibernate/Kafka/Docker behave as assumed. Run `./mvnw clean test` and `docker compose up` to confirm.
+* **Real bugs the verification found** (fixed): a PostgreSQL-only deadlock in the settlement lock order; admin endpoints that skipped the lockout check; a key-generation command that produced a format the application rejects; metrics not counted for unknown event types.
 
 ---
 
@@ -338,31 +591,24 @@ Business outcomes are HTTP 200 with an `outcome`: `SETTLED`, `REJECTED` (e.g. in
 
 | Scenario | What happens |
 |---|---|
-| **Request is duplicated** (many bridges, many retries) | Fast path finds the packet hash, or the `UNIQUE` constraint rejects the second insert; the loser is answered with the original transaction id and status (`DUPLICATE_DROPPED`). Money moves once. |
-| **Network fails after the transaction was processed** | The client never saw the result. It retries the same request (same ciphertext, or even a re-encrypted copy with the same nonce) and gets the original result, or asks `GET /api/transactions/by-packet/{hash}`. No double charge. |
-| **Two payments happen simultaneously from one account** | Both settle transactions serialise on the sender's row lock; the atomic conditional debit lets only payments the balance can cover succeed. Example: balance ₹1000, two ₹800 payments ⇒ one `SETTLED`, one `REJECTED`, final balance ₹200. |
-| **Request is replayed** | Identical bytes ⇒ original result, nothing applied. Same nonce with different content ⇒ HTTP 409 and a `NONCE_REUSE_CONFLICT` audit event. Too old / from the future ⇒ 422. |
-| **Balance is insufficient** | A `REJECTED` transaction with reason `INSUFFICIENT_FUNDS` is committed (balances untouched). Retrying the same payment returns the same answer. |
-| **DB transaction fails / DB crashes mid-transfer** | Debit, credit, status and audit rows roll back together; no half-applied transfer exists. Nothing was "claimed", so the same request can be retried. Lock timeouts/deadlock victims return 503 `RETRY_LATER`. |
-| **Signature is invalid** | HTTP 401, no transaction row, a `SIGNATURE_INVALID` audit event, and the caller's IP counts toward the failed-attempt lockout. |
-| **Encryption/decryption fails** | HTTP 400 `INVALID_PACKET` with a generic message; `DECRYPTION_FAILED` audit event; the real reason is never revealed to the caller. |
-| **Unexpected exception** | HTTP 500 `INTERNAL_ERROR` with the request id only; details in the server log; the packet is not burned. |
+| **Request duplicated** (many bridges, many retries) | Fast path or the `UNIQUE` constraint; the loser is answered with the original transaction. Money moves once; one outbox event |
+| **Network fails after the payment was processed** | Client retries the same request (or a re-encrypted copy with the same nonce) and gets the original result; or `GET /api/transactions/by-packet/{hash}` |
+| **Two payments hit one account at once** | They serialise on the sender's row lock; the atomic conditional debit lets only what the balance covers succeed (₹1000, two ₹800: one `SETTLED`, one `REJECTED`, ₹200 left) |
+| **Request replayed** | Identical bytes: original result, nothing applied. Same nonce, different content: `409` + audit. Old or future-dated: `422` |
+| **Balance insufficient** | `REJECTED` (committed, balances untouched); a retry returns the same answer |
+| **Database transaction fails** | Debit, credit, status, audit **and the outbox event** roll back together; nothing was "claimed"; the same request can be retried. Lock timeouts return `503` |
+| **Database crashes mid-transfer** | PostgreSQL's atomicity: the uncommitted transaction never happened. After restart the client's retry either finds the committed result or processes the payment once |
+| **PostgreSQL is down** | Payments cannot be processed (it is the source of truth) and return `503`/`500` without side effects; `/actuator/health/readiness` goes DOWN; clients retry safely. Redis, Kafka and the relay do not matter here |
+| **Redis down / slow** | Requests are not failed; limits fall back to per-instance memory behind a circuit breaker (degraded, not absent); alert on `upi_redis_fallbacks_total` |
+| **Kafka down** | Payments are unaffected. Events stay `PENDING` in the outbox, the relay pauses with backoff and publishes everything after recovery; alert on outbox lag |
+| **DB commit succeeds but publishing fails** | That is exactly the case the outbox covers: the event is already durable in the same commit and will be published later |
+| **Duplicate Kafka message** | The consumer's `processed_events` marker makes it a no-op |
+| **Consumer fails** | Its transaction rolls back (nothing marked), Kafka retries 3 times, then the record goes to the dead-letter topic; poison messages skip the retries |
+| **Signature invalid** | `401`, no transaction row, `SIGNATURE_INVALID` audit event, counts toward the failed-attempt lockout |
+| **Encryption/decryption fails** | `400 INVALID_PACKET`, generic message, `DECRYPTION_FAILED` audit event |
+| **Vault unreachable** | At startup: the application refuses to start. At runtime: the previously loaded keys keep working, `upi_key_refresh_total{result="refresh_failed"}` rises |
+| **Unexpected exception** | `500 INTERNAL_ERROR` with only the request id; details in the server log; the packet is not burned |
 
----
-
-## Database integrity and migrations
-
-Flyway owns the schema (`spring.jpa.hibernate.ddl-auto=none`). Previously the schema was regenerated by Hibernate on every start (`create-drop`) with no constraints beyond one unique index.
-
-| Table | Constraints added in `V2` |
-|---|---|
-| `accounts` | `CHECK (balance >= 0)`, `version NOT NULL`, `device_public_key` |
-| `transactions` | `UNIQUE(packet_hash)` (V1), `UNIQUE(sender_vpa, nonce)`, FKs to `accounts` for sender and receiver, `CHECK (amount > 0)`, `CHECK (sender_vpa <> receiver_vpa)`, `CHECK (hop_count >= 0)`, `CHECK (status IN (...))`, indexes on sender, receiver, `settled_at`, optimistic `version` |
-| `audit_events` | new; FK to `transactions`, indexes on transaction, packet hash, request id, time |
-
-**Migration safety.** `V2` adds columns as nullable, back-fills them (`nonce = 'legacy-<id>'`, `payment_fingerprint = packet_hash`) and only then adds `NOT NULL` and the new constraints. A database created by the old version is adopted at version 1 (`baseline-on-migrate`). The new `CHECK`/`FOREIGN KEY` constraints fail if existing data already violates them; the pre-flight queries are in the header of `V2__integrity_idempotency_audit.sql`. The migration is tested against a V1 database containing legacy rows.
-
----
 
 ## API reference
 
@@ -374,7 +620,10 @@ Flyway owns the schema (`spring.jpa.hibernate.ddl-auto=none`). Previously the sc
 | GET | `/api/transactions/by-packet/{sha256hex}` | public | status of a packet (no accounts/amounts): lost-response recovery |
 | GET | `/api/accounts`, `/api/transactions` | admin | dashboard data |
 | GET | `/api/audit?transactionId=\|packetHash=` | admin | audit trail (latest 100 if no filter) |
-| GET | `/api/metrics` | admin | counters / latencies |
+| GET | `/api/metrics` | admin | in-process counters / latencies (JSON) |
+| GET | `/api/admin/outbox` | admin | outbox status: pending / published / failed / oldest pending age |
+| POST | `/api/admin/outbox/requeue-failed` | admin | put dead-lettered events back in the queue |
+| GET | `:8081/actuator/health/{liveness,readiness}`, `:8081/actuator/prometheus` | internal network only | probes and Prometheus metrics (separate management port) |
 | POST | `/api/demo/send` | admin, demo only | build a signed packet and inject it into the mesh |
 | GET/POST | `/api/mesh/state`, `/gossip`, `/flush`, `/reset` | admin, demo only | simulator |
 
@@ -403,90 +652,44 @@ Response on a processed payment (HTTP 200):
 
 ---
 
-## Tests and verification status
-
-**Be clear about what has actually been run.** The hardening was developed in a sandbox where Maven Central was unreachable, so the Spring Boot test classes could **not** be executed there. Everything below is labelled accordingly. **Please run `./mvnw test` yourself** before relying on the Spring-level tests.
-
-### Executed in the authoring sandbox (JUnit 5 + real H2 engine, JDK 21, no Spring)
-
-| Test class | What it proves |
-|---|---|
-| `db.LedgerSchemaIntegrityTest` | Runs the real `V1`+`V2` migrations on H2: legacy-data backfill; `UNIQUE` on packet hash and (sender, nonce); foreign keys; `CHECK`s; rollback atomicity; **800 + 800 from ₹1000 (25 rounds) ⇒ exactly one succeeds**; 40 concurrent ₹100 ⇒ exactly 10; opposite-direction transfers (no deadlock, money conserved); 10 concurrent duplicates ⇒ one row, debited once |
-| `service.PipelineLogicTest` | The **real** ingestion/settlement/idempotency/audit services over in-memory fake repositories: every gate and outcome, conflicts, re-encrypted retries, rate limits, error non-leakage, retry-after-failure, concurrent duplicates and overspend attempts. Does **not** exercise real transactions/rollback |
-| `crypto.HybridCryptoServiceTest`, `crypto.KeyRingTest` | round-trip, bit-flips in every region, truncation, wrong key, AAD/key-id binding, IV uniqueness, rotation, legacy packets, no leakage in errors, fail-fast prod config |
-| `core.PaymentSignerTest`, `core.PaymentValidatorTest`, `core.FreshnessPolicyTest`, `core.TransactionStateMachineTest` | signatures (valid/forged/modified/malformed/injection), validation, time window boundaries, exhaustive state transitions |
-| `ratelimit.*`, `config.SecuritySettingsTest` | limit reached / reset / isolation / 16-thread exactness with an injected clock (no sleeps), exponential lockout, startup validation |
-| `TransactionLifecycleTest`, `SecretHygieneTest` | entity state guard (run against stub JPA annotations); repository scan for committed keys and `.gitignore` coverage |
-
-Mutation checks were run: removing the conditional debit, the signature check, the nonce-conflict check or the freshness check each makes the relevant tests fail.
-
-### Written, type-checked against hand-written API stubs, **NOT executed** (need Maven)
-
-`PaymentIdempotencyTest`, `DoubleSpendConcurrencyTest` (through the full Spring stack, incl. a forced failure after debit/credit and a successful retry), `ReplayProtectionTest`, `AuditTrailTest`, `ApiSecurityTest`, `ApiAdminLockoutTest`, `ApiRateLimitTest` (HTTP 429), `SenderRateLimitTest`, `ProductionStartupTest`, and the adapted `IdempotencyConcurrencyTest`. Stub type-checking only proves they compile against the API shapes I assumed; they have not run against real Spring, Hibernate or Flyway.
-
-```bash
-./mvnw test        # everything
-```
 
 ---
 
-## Interview map: question → code → test
+## Interview map and guide
 
-| Question | Answer in code | Evidence |
+A longer guide with 22 question-and-answer pairs and the honest framing is in **[docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md)**. Quick map:
+
+| Question | Code | Evidence |
 |---|---|---|
-| How do you prevent duplicate payments? | Arbiter `INSERT` in `SettlementService.settle`; `UNIQUE(packet_hash)` and `UNIQUE(sender_vpa, nonce)` in `V1/V2`; resolution in `BridgeIngestionService` | `LedgerSchemaIntegrityTest` (concurrent duplicate tests), `PipelineLogicTest`, `PaymentIdempotencyTest` |
-| How do you prevent double spending? | Sorted `FOR UPDATE` + atomic conditional debit + `CHECK (balance >= 0)` | `LedgerSchemaIntegrityTest` (800+800), `DoubleSpendConcurrencyTest` |
-| How do you prevent replay attacks? | Signature over canonical fields + `FreshnessPolicy` + permanent `UNIQUE(sender, nonce)` | `PaymentSignerTest`, `FreshnessPolicyTest`, `PipelineLogicTest`, `ReplayProtectionTest` |
-| Network fails after the payment? | Idempotent retry returns the original result; `GET /api/transactions/by-packet/{hash}` | `PipelineLogicTest`, `PaymentIdempotencyTest`, `ApiSecurityTest` |
-| Two requests hit the same account at once? | Row locks in canonical order + atomic debit | `LedgerSchemaIntegrityTest`, `DoubleSpendConcurrencyTest` |
-| How are encryption keys protected? | Environment-supplied, validated at startup, ids + rotation, never logged (`KeyRing`, `SecuritySettings`, `.gitignore`, `.env.example`) | `KeyRingTest`, `SecuritySettingsTest`, `SecretHygieneTest`, `ProductionStartupTest` |
-| Same request 10 times? | One logical transaction | `PipelineLogicTest` (20 threads), `LedgerSchemaIntegrityTest` |
-| Attacker modifies the request? | GCM tag + Ed25519 signature | `HybridCryptoServiceTest` (bit flips), `PaymentSignerTest`, `PipelineLogicTest` |
-| Database crashes during a transfer? | Single DB transaction; rollback of debit, credit, status, audit | `LedgerSchemaIntegrityTest.failure_mid_transfer_rolls_back…` (SQL level), `DoubleSpendConcurrencyTest` (service level, not yet executed) |
+| Prevent duplicate payments? | arbiter `INSERT` + `UNIQUE(packet_hash)`, `UNIQUE(sender, nonce)` | contract tests, `PipelineLogicTest`, `PaymentIdempotencyTest` |
+| Prevent double spending? | sorted `FOR UPDATE` + atomic conditional debit + `CHECK (balance >= 0)` | contract tests (H2 + PostgreSQL), `DoubleSpendConcurrencyTest` |
+| Prevent replay? | signature + freshness + permanent nonce uniqueness | `PaymentSignerTest`, `ReplayProtectionTest` |
+| Why an outbox? | `SettlementService` writes the event in the payment transaction | `OutboxFlowTest`, contract tests (atomic commit/rollback) |
+| Kafka down? | `OutboxRelay` pause/backoff | `OutboxRelayTest`, `OutboxFlowTest` |
+| Duplicate Kafka message? | `PaymentEventHandler` + `processed_events` | `PaymentEventHandlerTest`, `KafkaEndToEndTest` |
+| Redis down? | `Resilient*` decorators | `ResilientLimitersTest` |
+| Key rotation? | `RefreshableKeyProvider`, key id as GCM AAD | `RefreshableKeyProviderTest`, `HybridCryptoServiceTest` |
 
 ---
 
-## Limitations (not production-ready yet)
+## Production limitations
 
-Be honest about these in a review:
+This is a prototype. Be honest about these in a review:
 
-- **Spring-level tests were not executed** where this work was done (see above). Run them.
-- **Device key onboarding does not exist.** Demo accounts receive simulated device keys at startup. A real deployment needs enrollment (attestation, binding a key to a verified account, revocation, rotation); the schema has the column, nothing else.
-- **Rate limiting is per-process memory.** Multiple instances multiply the limits; limits reset on restart. A Redis implementation of `RateLimiter` is future work.
-- **Admin authentication is one shared static token**: no users, roles, rotation tooling or audit of who used it.
-- **Server RSA key is read from an environment variable.** Environment variables can leak through process listings and crash dumps; production should use a KMS/HSM or secret manager and never export the key into a general environment.
-- **The audit table is append-only by convention**, not tamper-evident (no hash chain, no database trigger). A DBA can edit it.
-- **Idempotency/nonce records grow forever** (one row per payment). Partitioning/archival is future work; the freshness window would let you prune safely only after redefining the retention rule.
-- **Default database is in-memory H2** (data lost on restart); migrations are tested on H2 only. PostgreSQL needs `flyway-database-postgresql` and a driver, and has not been tried.
-- **Hibernate schema validation is off** (`ddl-auto=none`) because it could not be exercised here; switching to `validate` once the app runs is recommended.
-- **Money handling is single-currency `NUMERIC(19,2)`**, no ledger double-entry, reconciliation or settlement with a real bank.
-- **No TLS configuration, CORS policy or security headers** are provided; terminate TLS in front of the app.
-- **`X-Forwarded-For` is not trusted**, so behind a proxy all clients may look like one IP unless the container is configured for the proxy.
-- **Metrics are in-process counters**, not Prometheus/OpenTelemetry.
-- The inherent limitations of offline payments are listed at the end of this document and are unchanged.
-
----
-
-## Production scaling: implemented now vs future
-
-**IMPLEMENTED NOW**
-
-- Database-enforced idempotency (packet hash, payment id), replay protection, non-negative balances, referential integrity, valid statuses, indexes for the lookup paths used.
-- Row locking in canonical order, atomic conditional updates, short transactions (one payment each; cryptography is done *before* the transaction opens).
-- Explicit state machine, transactional audit trail, structured logs with request ids, health check, basic counters.
-- Environment-based secrets with fail-fast production validation, key ids and a rotation path.
-- Single-instance rate limiting and lockout behind an interface.
-- Flyway migrations.
-
-**FUTURE PRODUCTION IMPROVEMENT** (not implemented; do not claim otherwise)
-
-- Redis (or similar) implementation of `RateLimiter` for distributed limits.
-- KMS/HSM-held server key; automated key rotation.
-- Device enrollment and key revocation service.
-- PostgreSQL with connection-pool tuning, read replicas for dashboards, partitioned `transactions`/`audit_events`.
-- Asynchronous work (queue) only if settlement needs to call slow external systems; today settlement is a fast local transaction and does not need one.
-- Prometheus/OpenTelemetry metrics and tracing; alerting on lockout/replay spikes.
-- Tamper-evident audit log (hash chain or WORM storage); real RBAC for operators.
+* **Not a bank-grade ledger.** Single currency, no double-entry bookkeeping, no reconciliation, no settlement with a real bank or NPCI, no regulatory controls (KYC, limits per day, fraud scoring), no HSM-backed PIN verification. It must not be described as real UPI infrastructure.
+* **Spring-level, Docker and Kafka tests were not executed by the author of this change** (see verification status). CI will run them.
+* **Device key onboarding does not exist.** Demo accounts receive simulated device keys; production needs enrolment (attestation, binding a key to a verified account, revocation, rotation).
+* **The server key is decrypted in application memory.** Vault protects it at rest and in transit, but a KMS/HSM that performs the RSA operation without releasing the key is not implemented. No AWS KMS provider is included (the `KeyMaterialSource` interface is the extension point).
+* **Single-node infrastructure in the Docker stack** (one PostgreSQL, one Redis, one Kafka broker, replication factor 1). No HA, failover, backups or point-in-time recovery are configured.
+* **Redis outage degrades rate limiting** to per-instance limits, by design.
+* **Outbox is at-least-once**, ordering is guaranteed per payment only, and the relay holds row locks while waiting (bounded) for Kafka acknowledgements; very high throughput would need a log-based CDC (e.g. Debezium) instead of polling.
+* **The outbox, audit and idempotency tables grow forever.** Partitioning/archival is not implemented. The audit log is append-only by convention, not tamper-evident.
+* **Kafka topic carries personal data** (VPAs, amounts) in clear text on the broker; the stack uses an unauthenticated PLAINTEXT listener inside the compose network. Use TLS, SASL and ACLs for anything real.
+* **Admin access is one shared static token**; no users, roles or per-action audit.
+* **Actuator has no authentication** and relies on network isolation of port 8081.
+* **No TLS termination, CORS or security-header configuration** is provided; put a reverse proxy in front. `X-Forwarded-For` is deliberately not trusted.
+* **Metrics are not alerting.** Example rules exist (`ops/prometheus/alerts.yml`) but no Alertmanager is wired.
+* **A stale `security-hardening.patch` sits in the repository root** (an artefact of applying the earlier work); it is excluded from the Docker context and should simply be deleted (`git rm security-hardening.patch`).
 
 ---
 
