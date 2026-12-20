@@ -31,10 +31,18 @@ public class AppConfig {
             @Value("${upi.security.admin-token:}") String adminToken,
             @Value("${upi.crypto.private-key:}") String serverPrivateKey,
             @Value("${upi.demo.enabled:true}") boolean demoEnabled,
-            @Value("${spring.datasource.url:}") String databaseUrl) {
-        SecuritySettings s = new SecuritySettings(environment, adminToken, serverPrivateKey, demoEnabled, databaseUrl);
+            @Value("${spring.datasource.url:}") String databaseUrl,
+            @Value("${upi.crypto.provider:env}") String keyProvider) {
+        SecuritySettings s = new SecuritySettings(environment, adminToken, serverPrivateKey, demoEnabled, databaseUrl, keyProvider);
         s.validate();
         return s;
+    }
+
+    /** Only when keys can change at runtime (vault): re-read them periodically so rotation needs no restart. */
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "upi.crypto.provider", havingValue = "vault")
+    public KeyRefreshScheduler keyRefreshScheduler(ServerKeyHolder keys) {
+        return new KeyRefreshScheduler(keys);
     }
 
     @Bean
