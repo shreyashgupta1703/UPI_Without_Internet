@@ -1,0 +1,14 @@
+.git
+.github
+.idea
+.vscode
+target
+**/*.iml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+docs
+*.md
+security-hardening.patch

@@ -64,4 +64,34 @@ class KeyRingTest {
         KeyRing r = KeyRing.load(false, "k2", null, "k1:" + KeyRing.encodePrivate(old.getPrivate()));
         assertEquals(java.util.List.of("k2", "k1"), r.decryptKeyIds());
     }
+
+    /** Extracts the PKCS#1 RSAPrivateKey that sits inside a PKCS#8 structure (what `openssl genpkey -outform DER` emits on OpenSSL 3.x). */
+    private static byte[] pkcs1From(byte[] pkcs8) {
+        int[] pos = {0};
+        readTlv(pkcs8, pos, true);                       // outer SEQUENCE: step INTO it
+        readTlv(pkcs8, pos, false);                      // version INTEGER
+        readTlv(pkcs8, pos, false);                      // AlgorithmIdentifier SEQUENCE
+        return readTlv(pkcs8, pos, false);               // OCTET STRING content = PKCS#1 key
+    }
+
+    private static byte[] readTlv(byte[] b, int[] pos, boolean stepInto) {
+        int p = pos[0] + 1;                              // skip tag
+        int len = b[p++] & 0xff;
+        if (len >= 0x80) { int n = len & 0x7f; len = 0; for (int i = 0; i < n; i++) len = (len << 8) | (b[p++] & 0xff); }
+        byte[] content = java.util.Arrays.copyOfRange(b, p, p + len);
+        pos[0] = stepInto ? p : p + len;
+        return content;
+    }
+
+    @Test
+    void a_pkcs1_key_is_rejected_with_an_actionable_hint_and_without_echoing_it() {
+        byte[] pkcs8 = KeyRing.generateRsa(2048).getPrivate().getEncoded();
+        String pkcs1 = java.util.Base64.getEncoder().encodeToString(pkcs1From(pkcs8));
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> KeyRing.load(true, "k1", pkcs1, null));
+        assertTrue(e.getMessage().contains("PKCS#8"), e.getMessage());
+        assertTrue(e.getMessage().contains("openssl pkcs8 -topk8"), "tells the operator how to fix it");
+        assertFalse(e.getMessage().contains(pkcs1.substring(0, 30)));
+        // and the proper PKCS#8 form of the same key is accepted
+        assertDoesNotThrow(() -> KeyRing.load(true, "k1", java.util.Base64.getEncoder().encodeToString(pkcs8), null));
+    }
 }

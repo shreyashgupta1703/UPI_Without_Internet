@@ -1,5 +1,6 @@
 package com.demo.upimesh.ratelimit;
 
+import com.demo.upimesh.support.TestClock;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
@@ -13,15 +14,6 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Deterministic: a controllable clock replaces sleeps. */
 class InMemoryRateLimiterTest {
-
-    static final class TestClock extends Clock {
-        private volatile long millis = 1_700_000_000_000L;
-        void advance(Duration d) { millis += d.toMillis(); }
-        @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
-        @Override public Clock withZone(java.time.ZoneId z) { return this; }
-        @Override public Instant instant() { return Instant.ofEpochMilli(millis); }
-        @Override public long millis() { return millis; }
-    }
 
     private final TestClock clock = new TestClock();
     private final InMemoryRateLimiter limiter = new InMemoryRateLimiter(clock);

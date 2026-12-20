@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * baseLock, then 2x, 4x ... up to maxLock on each further lockout. A success
  * clears the key. Same single-JVM caveat as InMemoryRateLimiter.
  */
-public final class FailureLockout {
+public final class FailureLockout implements FailureTracker {
 
     private record State(int failures, long windowStartMs, long lockedUntilMs, int level, long lastActivityMs) {}
 
@@ -33,6 +33,7 @@ public final class FailureLockout {
     }
 
     /** Seconds until the key may try again; 0 if it is not locked. */
+    @Override
     public long retryAfterSeconds(String key) {
         State s = states.get(key);
         long now = clock.millis();
@@ -44,6 +45,7 @@ public final class FailureLockout {
         return retryAfterSeconds(key) > 0;
     }
 
+    @Override
     public void recordFailure(String key) {
         final long now = clock.millis();
         states.compute(key, (k, s) -> {
@@ -61,11 +63,13 @@ public final class FailureLockout {
         });
     }
 
+    @Override
     public void recordSuccess(String key) {
         states.remove(key);
     }
 
     /** Drop entries idle for longer than the failure window plus the max lock duration. */
+    @Override
     public void evictIdle() {
         long cutoff = clock.millis() - failureWindowMs - maxLockMs;
         states.values().removeIf(s -> s.lastActivityMs() < cutoff && s.lockedUntilMs() < clock.millis());
