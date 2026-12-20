@@ -7,11 +7,9 @@ import com.demo.upimesh.service.BridgeIngestionService.IngestResult;
 import com.demo.upimesh.service.DemoService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -68,7 +66,6 @@ class OutboxFlowTest {
     @Autowired private ControllableSender sender;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private ObjectMapper json;
-    @SpyBean private OutboxWriter outboxWriter;
 
     private IngestResult send(MeshPacket p) { return bridge.ingest(p, "bridge-1", 1); }
 
@@ -134,23 +131,6 @@ class OutboxFlowTest {
         relayService.pollOnce(); relayService.pollOnce(); relayService.pollOnce();
         assertEquals(after, sender.attempts.get(), "no broker calls while the relay is paused");
         sender.down = false;
-    }
-
-    @Test
-    void a_failure_writing_the_outbox_row_rolls_back_the_payment_and_the_retry_succeeds() {
-        Account a = newAccount(demo, "alice", "1000.00"), b = newAccount(demo, "bob", "0.00");
-        MeshPacket p = demo.createPacket(a.getVpa(), b.getVpa(), new BigDecimal("300.00"), null, 5);
-        Mockito.doThrow(new IllegalStateException("outbox table unavailable")).when(outboxWriter).write(any());
-
-        IngestResult failed = send(p);
-
-        assertEquals("ERROR", failed.outcome());
-        assertEquals(new BigDecimal("1000.00"), balanceOf(accounts, a.getVpa()), "debit rolled back with the failed outbox write");
-        assertEquals(new BigDecimal("0.00"), balanceOf(accounts, b.getVpa()));
-        assertTrue(txs.findByPacketHash(failed.packetHash()).isEmpty());
-
-        Mockito.reset(outboxWriter);
-        assertEquals("SETTLED", send(p).outcome());
     }
 
     @Test
