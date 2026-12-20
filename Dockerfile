@@ -3,7 +3,7 @@
 # Stage 1: build the jar with the Maven wrapper. Dependencies are cached between builds (BuildKit
 # cache mount), so only changed sources are recompiled.
 # ------------------------------------------------------------------------------------------------
-FROM eclipse-temurin:17-jdk AS build
+FROM eclipse-temurin:25-jdk AS build
 WORKDIR /workspace
 COPY .mvn .mvn
 COPY mvnw pom.xml ./
@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q -DskipTests package
 # ------------------------------------------------------------------------------------------------
 # Stage 2: minimal runtime. JRE only, non-root user, no build tools, no secrets.
 # ------------------------------------------------------------------------------------------------
-FROM eclipse-temurin:17-jre-alpine
+FROM eclipse-temurin:25-jre-alpine
 RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
 WORKDIR /app
 COPY --from=build --chown=app:app /workspace/target/upi-mesh.jar /app/upi-mesh.jar
