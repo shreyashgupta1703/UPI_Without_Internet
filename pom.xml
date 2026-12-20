@@ -126,6 +126,8 @@
     </dependencies>
 
     <build>
+        <!-- A stable jar name keeps the Dockerfile and CI simple: target/upi-mesh.jar -->
+        <finalName>upi-mesh</finalName>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

@@ -115,7 +115,8 @@ public final class KeyRing implements KeyProvider {
             throw e;
         } catch (GeneralSecurityException | RuntimeException e) {
             // Deliberately no cause and no input echoed: key material must never reach logs.
-            throw new IllegalStateException("Invalid RSA private key encoding for key id '" + kid + "'");
+            throw new IllegalStateException("Invalid RSA private key encoding for key id '" + kid + "': expected base64 of a PKCS#8 DER "
+                    + "key (convert with: openssl pkcs8 -topk8 -nocrypt -outform DER)");
         }
     }
 

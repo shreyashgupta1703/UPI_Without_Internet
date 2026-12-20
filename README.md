@@ -168,7 +168,7 @@ Generate values:
 
 ```bash
 openssl rand -base64 48                                                    # UPI_ADMIN_TOKEN
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform DER | base64 -w0   # UPI_SERVER_PRIVATE_KEY
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | openssl pkcs8 -topk8 -nocrypt -outform DER | base64 | tr -d '\n'   # UPI_SERVER_PRIVATE_KEY (must be PKCS#8)
 ```
 
 **Fail-safe startup.** With `UPI_ENV=prod` the application **refuses to start** if the private key or a strong admin token is missing, or if the demo is enabled (`SecuritySettings`, `KeyRing`). Error messages name the *variable*, never its value, and carry no cause that could echo key material. In dev, a missing key produces an ephemeral key and a loud warning.
