@@ -1,5 +1,6 @@
 package com.demo.upimesh.ratelimit;
 
+import com.demo.upimesh.support.TestClock;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -8,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class AbuseProtectionTest {
 
-    private final InMemoryRateLimiterTest.TestClock clock = new InMemoryRateLimiterTest.TestClock();
+    private final TestClock clock = new TestClock();
 
     private AbuseProtection protection() {
         return new AbuseProtection(new InMemoryRateLimiter(clock),

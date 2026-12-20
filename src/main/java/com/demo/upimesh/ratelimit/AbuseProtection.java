@@ -21,14 +21,14 @@ import java.time.Duration;
 public final class AbuseProtection {
 
     private final RateLimiter limiter;
-    private final FailureLockout ingestFailures;
-    private final FailureLockout adminFailures;
+    private final FailureTracker ingestFailures;
+    private final FailureTracker adminFailures;
     private final RateRule ingestRule;
     private final RateRule adminRule;
     private final RateRule publicRule;
     private final RateRule senderRule;
 
-    public AbuseProtection(RateLimiter limiter, FailureLockout ingestFailures, FailureLockout adminFailures,
+    public AbuseProtection(RateLimiter limiter, FailureTracker ingestFailures, FailureTracker adminFailures,
                            int ingestPerIpPerMinute, int adminPerIpPerMinute,
                            int publicPerIpPerMinute, int perSenderPerMinute) {
         this.limiter = limiter;
@@ -67,7 +67,7 @@ public final class AbuseProtection {
 
     /** Periodic cleanup so tracking tables cannot grow without bound. */
     public void housekeeping() {
-        if (limiter instanceof InMemoryRateLimiter mem) mem.evictExpired();
+        limiter.housekeeping();
         ingestFailures.evictIdle();
         adminFailures.evictIdle();
     }

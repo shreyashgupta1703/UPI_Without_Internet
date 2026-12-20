@@ -1,0 +1,19 @@
+# Overlay: run the interactive DEMO (dashboard, simulated phones, demo accounts) on top of the real infrastructure.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --build
+#   open http://localhost:8080
+#
+# Uses the `dev` profile (demo enabled, ephemeral server key, open admin endpoints) but with REAL PostgreSQL,
+# Redis and Kafka, so you can watch payments flow through the outbox to Kafka and the notification consumer.
+# NEVER expose this variant to a network you do not control.
+services:
+  app:
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      UPI_ENV: dev
+      UPI_DEMO_ENABLED: "true"
+      UPI_ADMIN_TOKEN: ""
+      UPI_SERVER_PRIVATE_KEY: ""
+      UPI_REDIS_ENABLED: "true"
+      UPI_EVENTS_ENABLED: "true"
+      UPI_EVENTS_CONSUMER_ENABLED: "true"

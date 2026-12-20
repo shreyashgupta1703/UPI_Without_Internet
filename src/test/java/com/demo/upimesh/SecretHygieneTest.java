@@ -50,7 +50,8 @@ class SecretHygieneTest {
     void env_example_has_no_real_values_for_secrets() throws IOException {
         for (String line : Files.readAllLines(Paths.get(".env.example"))) {
             if (line.startsWith("UPI_ADMIN_TOKEN=") || line.startsWith("UPI_SERVER_PRIVATE_KEY=")
-                    || line.startsWith("UPI_RETIRED_PRIVATE_KEYS=") || line.startsWith("UPI_DB_PASSWORD=")) {
+                    || line.startsWith("UPI_RETIRED_PRIVATE_KEYS=") || line.startsWith("UPI_DB_PASSWORD=")
+                    || line.startsWith("POSTGRES_PASSWORD=") || line.startsWith("REDIS_PASSWORD=")) {
                 assertEquals(line.indexOf('=') + 1, line.length(), "secret placeholder must be empty: " + line.split("=")[0]);
             }
         }

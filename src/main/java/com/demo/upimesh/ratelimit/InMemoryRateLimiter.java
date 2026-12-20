@@ -61,6 +61,11 @@ public final class InMemoryRateLimiter implements RateLimiter {
         return out.get();
     }
 
+    @Override
+    public void housekeeping() {
+        evictExpired();
+    }
+
     public void evictExpired() {
         long now = clock.millis();
         windows.values().removeIf(w -> now >= w.endMs());

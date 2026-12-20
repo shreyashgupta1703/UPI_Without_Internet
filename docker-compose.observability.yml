@@ -1,0 +1,28 @@
+# Overlay: Prometheus (metrics + alert rules) and Jaeger (traces).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d --build
+#   Prometheus  http://localhost:9090      Jaeger  http://localhost:16686
+services:
+  app:
+    environment:
+      UPI_TRACING_SAMPLING: "1.0"
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
+    depends_on:
+      jaeger: { condition: service_started }
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"     # bound to localhost only
+    depends_on:
+      - app
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"   # UI, localhost only

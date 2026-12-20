@@ -1,0 +1,57 @@
+# Example alert rules. They show what to watch in this system and why; tune thresholds to your traffic.
+groups:
+  - name: upi-mesh
+    rules:
+      - alert: OutboxPublishingLag
+        expr: upi_outbox_oldest_pending_seconds > 300
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Payment events have waited > 5 min in the outbox (Kafka down or relay stuck)"
+          description: "Payments are NOT affected; downstream consumers (notifications) are delayed."
+
+      - alert: OutboxDeadLetters
+        expr: upi_outbox_failed > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Outbox events were dead-lettered and need an operator (POST /api/admin/outbox/requeue-failed)"
+
+      - alert: RedisFallbackActive
+        expr: increase(upi_redis_fallbacks_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Rate limiting fell back to per-instance memory: Redis is unreachable or slow"
+
+      - alert: SignatureFailuresSpike
+        expr: sum(rate(upi_ingest_rejections_total{reason="invalid_signature"}[5m])) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Sustained invalid-signature rejections: forged-packet attempt or a client bug"
+
+      - alert: ReplayConflicts
+        expr: increase(upi_replay_conflicts_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A payment id was re-used with different content (replay/tamper attempt)"
+
+      - alert: SettlementErrors
+        expr: sum(rate(upi_payments_total{outcome=~"error|retry_later"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Payments are failing with internal errors or lock timeouts (database trouble?)"
+
+      - alert: KeyRefreshFailing
+        expr: increase(upi_key_refresh_total{result="refresh_failed"}[15m]) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: "Cannot refresh server keys from the secret store; running on the previously loaded keys"
+
+      - alert: HighApiErrorRate
+        expr: sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) / sum(rate(http_server_requests_seconds_count[5m])) > 0.02
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "More than 2% of API requests return 5xx"

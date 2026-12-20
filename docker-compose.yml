@@ -1,0 +1,88 @@
+# Production-like stack: application + PostgreSQL + Redis + Kafka.
+#
+#   scripts/generate-env.sh        # creates .env with random secrets (once)
+#   docker compose up -d --build
+#
+# Nothing secret lives in this file: every credential comes from .env (git-ignored) and compose refuses to start
+# when one is missing (the ":?" syntax). Only the API port 8080 is published; the databases, Kafka and the
+# management port 8081 are reachable only from inside the compose network.
+name: upi-mesh
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-upi}
+      POSTGRES_USER: ${POSTGRES_USER:-upi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/generate-env.sh to create .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data      # the ledger survives restarts and `docker compose down`
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?run scripts/generate-env.sh to create .env}
+    # Ephemeral by design (rate-limit counters only): no persistence, bounded memory, evict soonest-to-expire first.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --save '' --appendonly no --maxmemory 128mb --maxmemory-policy volatile-ttl"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  kafka:
+    image: apache/kafka:3.8.0                       # single-node KRaft broker (no ZooKeeper)
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+    restart: unless-stopped
+
+  app:
+    build: .
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis:    { condition: service_healthy }
+      kafka:    { condition: service_healthy }
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      UPI_DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-upi}
+      UPI_DB_USER: ${POSTGRES_USER:-upi}
+      UPI_DB_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/generate-env.sh to create .env}
+      UPI_REDIS_HOST: redis
+      UPI_REDIS_PASSWORD: ${REDIS_PASSWORD:?run scripts/generate-env.sh to create .env}
+      UPI_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      UPI_KAFKA_CREATE_TOPICS: "true"
+      UPI_ADMIN_TOKEN: ${UPI_ADMIN_TOKEN:?run scripts/generate-env.sh to create .env}
+      # Local stack: the server key comes from the environment. For real production use UPI_KEY_PROVIDER=vault.
+      UPI_KEY_PROVIDER: ${UPI_KEY_PROVIDER:-env}
+      UPI_SERVER_KEY_ID: ${UPI_SERVER_KEY_ID:-k1}
+      UPI_SERVER_PRIVATE_KEY: ${UPI_SERVER_PRIVATE_KEY:-}
+    ports:
+      - "8080:8080"          # public API only; 8081 (actuator) is intentionally NOT published
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
