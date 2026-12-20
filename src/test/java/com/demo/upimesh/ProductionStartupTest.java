@@ -27,7 +27,7 @@ class ProductionStartupTest {
     @Test
     void prod_without_secrets_does_not_start() {
         Exception e = assertThrows(Exception.class, () -> SpringApplication.run(UpiMeshApplication.class,
-                "--server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=dev",
+                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=dev",
                 "--spring.datasource.url=jdbc:h2:mem:prod_fail;DB_CLOSE_DELAY=-1",
                 "--upi.security.environment=prod"));
         String msg = rootMessage(e);
@@ -38,7 +38,7 @@ class ProductionStartupTest {
     void prod_with_demo_enabled_does_not_start() {
         String key = KeyRing.encodePrivate(KeyRing.generateRsa(2048).getPrivate());
         Exception e = assertThrows(Exception.class, () -> SpringApplication.run(UpiMeshApplication.class,
-                "--server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=dev",
+                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=dev",
                 "--spring.datasource.url=jdbc:h2:mem:prod_demo;DB_CLOSE_DELAY=-1",
                 "--upi.security.environment=prod", "--upi.crypto.private-key=" + key,
                 "--upi.security.admin-token=" + "a".repeat(40), "--upi.demo.enabled=true"));
@@ -50,7 +50,7 @@ class ProductionStartupTest {
     void prod_with_an_h2_database_does_not_start() {
         String key = KeyRing.encodePrivate(KeyRing.generateRsa(2048).getPrivate());
         Exception e = assertThrows(Exception.class, () -> SpringApplication.run(UpiMeshApplication.class,
-                "--server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=dev",
+                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=dev",
                 "--spring.datasource.url=jdbc:h2:mem:prod_h2;DB_CLOSE_DELAY=-1",
                 "--upi.security.environment=prod", "--upi.crypto.private-key=" + key,
                 "--upi.security.admin-token=" + "a".repeat(40), "--upi.demo.enabled=false"));
@@ -60,7 +60,7 @@ class ProductionStartupTest {
     @Test
     void the_prod_profile_without_database_credentials_does_not_start() {
         Exception e = assertThrows(Exception.class, () -> SpringApplication.run(UpiMeshApplication.class,
-                "--server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod"));
+                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod"));
         assertTrue(rootMessage(e).contains("UPI_DB_URL"), "a missing DB variable must fail startup: " + rootMessage(e));
     }
 
@@ -76,7 +76,7 @@ class ProductionStartupTest {
         String sep = pg.jdbcUrl().contains("?") ? "&" : "?";
         String key = KeyRing.encodePrivate(KeyRing.generateRsa(2048).getPrivate());
         try (ConfigurableApplicationContext ctx = SpringApplication.run(UpiMeshApplication.class,
-                "--server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod",
+                "--server.port=0", "--management.server.port=0", "--spring.main.banner-mode=off", "--spring.profiles.active=prod",
                 "--UPI_DB_URL=" + pg.jdbcUrl() + sep + "currentSchema=" + schema,
                 "--UPI_DB_USER=" + pg.user(), "--UPI_DB_PASSWORD=" + pg.password(),
                 "--upi.crypto.private-key=" + key,

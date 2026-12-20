@@ -4,7 +4,11 @@ import com.demo.upimesh.core.FreshnessPolicy;
 import com.demo.upimesh.core.OpsMetrics;
 import com.demo.upimesh.crypto.HybridCryptoService;
 import com.demo.upimesh.crypto.ServerKeyHolder;
+import com.demo.upimesh.events.OutboxEventRepository;
+import com.demo.upimesh.observability.MicrometerMetricsSink;
+import com.demo.upimesh.observability.OutboxGauges;
 import com.demo.upimesh.ratelimit.*;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.beans.factory.annotation.Value;
@@ -57,9 +61,21 @@ public class AppConfig {
         return new FreshnessPolicy(maxAgeSeconds, clockSkewSeconds);
     }
 
+    /**
+     * Application metrics. When Micrometer is present (always, with Actuator) every observation is also published
+     * to the MeterRegistry, which is what Prometheus scrapes. Business code only ever sees OpsMetrics.
+     */
     @Bean
-    public OpsMetrics opsMetrics() {
-        return new OpsMetrics();
+    public OpsMetrics opsMetrics(ObjectProvider<MeterRegistry> registry) {
+        OpsMetrics metrics = new OpsMetrics();
+        MeterRegistry r = registry.getIfAvailable();
+        if (r != null) metrics.setSink(new MicrometerMetricsSink(r));
+        return metrics;
+    }
+
+    @Bean
+    public OutboxGauges outboxGauges(OutboxEventRepository repo, Clock clock) {
+        return new OutboxGauges(repo, clock);
     }
 
     /**
